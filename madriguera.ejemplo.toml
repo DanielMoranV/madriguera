@@ -17,3 +17,16 @@ prueba_de = "ventas"
 [fuentes.inventario]
 ruta = "/mnt/datos/inventario"
 codepage = "cp1252"
+
+# Servidor HTTP/JSON (madriguera-servidor). Ver docs/SERVIDOR.md.
+# La línea de comandos y la librería de Python ignoran esta sección.
+[servidor]
+escuchar = "0.0.0.0:8443"
+tls = { certificado = "servidor.crt", clave = "servidor.key" }
+cerrar_inactivas_segundos = 30    # cerrar archivos sin uso (FoxPro necesita exclusiva para PACK/REINDEX)
+
+# Un bloque por cliente. Generar con: madriguera-servidor token --nombre laravel --fuentes ventas
+[[servidor.clientes]]
+nombre = "laravel"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+fuentes = ["ventas", "inventario"]

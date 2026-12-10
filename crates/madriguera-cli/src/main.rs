@@ -3,18 +3,15 @@
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::str::FromStr;
 use std::time::Instant;
 
-use chrono::{NaiveDate, NaiveDateTime};
 use clap::{Parser, Subcommand, ValueEnum};
 use madriguera::dbf::{Campo, Registro, Tabla};
-use madriguera::expr::{Expresion, Tipo};
-use madriguera::indice::{InformeValidacion, TagIndice};
+use madriguera::expr::Tipo;
+use madriguera::indice::{valor_desde_texto, InformeValidacion, TagIndice};
 use madriguera::{
     Codepage, Configuracion, Criterio, ModoBusqueda, OpcionesApertura, Sobre, Valor, Via,
 };
-use rust_decimal::Decimal;
 use serde_json::{json, Map, Value};
 
 /// Inspecciona y exporta tablas Visual FoxPro (DBF, FPT) en disco local o red.
@@ -237,7 +234,7 @@ fn ejecutar(cli: Cli) -> Res<()> {
             } else {
                 Sobre::Campo(&campo)
             };
-            let tipo = tipo_objetivo(&t, sobre)?;
+            let tipo = t.tipo_busqueda(sobre)?;
             let criterio = if prefijo {
                 Criterio::Prefijo(valor)
             } else if let Some(hasta) = hasta {
@@ -245,7 +242,7 @@ fn ejecutar(cli: Cli) -> Res<()> {
                     if v.is_empty() {
                         Ok(None)
                     } else {
-                        Ok(Some(interpretar_valor(tipo, v)?))
+                        Ok(Some(valor_desde_texto(tipo, v)?))
                     }
                 };
                 Criterio::Rango {
@@ -253,7 +250,7 @@ fn ejecutar(cli: Cli) -> Res<()> {
                     hasta: extremo(&hasta)?,
                 }
             } else {
-                Criterio::Igual(interpretar_valor(tipo, &valor)?)
+                Criterio::Igual(valor_desde_texto(tipo, &valor)?)
             };
             let inicio = Instant::now();
             let b = t.buscar(sobre, &criterio, modo.into())?;
@@ -560,47 +557,6 @@ fn escribir_registros(
         );
     }
     Ok(())
-}
-
-/// Tipo de la expresión sobre la que se busca.
-fn tipo_objetivo(t: &Tabla, sobre: Sobre<'_>) -> Res<Tipo> {
-    match sobre {
-        Sobre::Campo(c) => Ok(Expresion::compilar(c, t.cabecera(), t.codepage())?.tipo()),
-        Sobre::Tag(nombre) => {
-            let indice = t.indice()?.ok_or("la tabla no tiene índice CDX")?;
-            let tag = indice
-                .tag(nombre)
-                .ok_or_else(|| format!("no existe el tag {nombre}"))?;
-            match &tag.expresion {
-                Ok(e) => Ok(e.tipo()),
-                Err(e) => {
-                    Err(format!("la expresión del tag {nombre} no se puede evaluar: {e}").into())
-                }
-            }
-        }
-    }
-}
-
-fn interpretar_valor(tipo: Tipo, texto: &str) -> Res<Valor> {
-    Ok(match tipo {
-        Tipo::Caracter => Valor::Texto(texto.to_string()),
-        Tipo::Numerico => Valor::Numero(
-            Decimal::from_str(texto.trim()).map_err(|e| format!("número {texto:?}: {e}"))?,
-        ),
-        Tipo::Fecha => Valor::Fecha(
-            NaiveDate::parse_from_str(texto.trim(), "%Y-%m-%d")
-                .map_err(|e| format!("fecha {texto:?} (AAAA-MM-DD): {e}"))?,
-        ),
-        Tipo::FechaHora => Valor::FechaHora(
-            NaiveDateTime::parse_from_str(texto.trim(), "%Y-%m-%dT%H:%M:%S")
-                .map_err(|e| format!("fecha y hora {texto:?} (AAAA-MM-DDTHH:MM:SS): {e}"))?,
-        ),
-        Tipo::Logico => match texto.trim().to_ascii_uppercase().as_str() {
-            "T" | "Y" | ".T." | "TRUE" | "S" => Valor::Logico(true),
-            "F" | "N" | ".F." | "FALSE" => Valor::Logico(false),
-            _ => return Err(format!("lógico {texto:?}: usar T o F").into()),
-        },
-    })
 }
 
 fn nombre_tipo(tipo: Tipo) -> &'static str {

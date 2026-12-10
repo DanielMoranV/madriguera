@@ -9,7 +9,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 
 ## Estado
 
-**Fase 3: librería de Python.**
+**Fase 4: servidor HTTP/JSON para la red local.**
 
 | | |
 |---|---|
@@ -21,7 +21,8 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | CDX | tags, búsqueda exacta, por prefijo y por rango, verificada contra los datos |
 | CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice` |
 | Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas |
-| DBC, SQL, servidor | pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
+| Servidor | `madriguera-servidor`: API JSON de solo lectura con tokens y TLS, para Laravel u otros lenguajes — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
+| DBC, SQL | pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
 
 Las decisiones de diseño salen de un sistema real en producción; están en
 [docs/LECCIONES.md](docs/LECCIONES.md).
@@ -112,6 +113,29 @@ let b = tabla.buscar(
 )?;
 println!("{} registros por {:?}", b.registros.len(), b.via);
 ```
+
+### Desde otros lenguajes (Laravel, .NET…)
+
+`madriguera-servidor` publica las tablas como API JSON en la red local:
+
+```bash
+madriguera-servidor token --nombre laravel --fuentes sisclin
+```
+
+```bash
+madriguera-servidor -c madriguera.toml
+```
+
+```php
+$b = Http::withToken(env('MADRIGUERA_TOKEN'))
+    ->get('https://servidor:8443/fuentes/sisclin/tablas/sc0011/buscar', [
+        'campo' => 'NUM_DOC', 'valor' => '0000012345',
+    ])->throw()->json();
+```
+
+Configuración, seguridad, rutas y un cliente completo para Laravel en
+[docs/SERVIDOR.md](docs/SERVIDOR.md). El CI deja los binarios compilados de
+Windows y Linux como artefactos de cada ejecución.
 
 ### Desde Python
 

@@ -237,8 +237,9 @@ sistema FoxPro.
 
 - **Aplicado:** en Python, `Tabla.cerrar()` y `with madriguera.abrir(...)`;
   la documentación pide cerrar las tablas que no se usan.
-- **Pendiente:** comprobarlo contra VFP real en la red, y decidir si el
-  servidor de la fase 4 abre y cierra los archivos en cada consulta.
+- **Aplicado en el servidor:** las tablas sin uso se cierran a los
+  `cerrar_inactivas_segundos` (30 por omisión).
+- **Pendiente:** comprobarlo contra VFP real en la red.
 
 ### 24. Los datos reales no salen de su servidor
 

@@ -1,0 +1,259 @@
+# Servidor HTTP/JSON
+
+`madriguera-servidor` publica las tablas en la red local como una API JSON de
+**solo lectura**. Sirve a cualquier lenguaje con un cliente HTTP: PHP/Laravel,
+.NET, JavaScript, Python sin la librería nativa...
+
+Lo ideal es instalarlo **en el servidor de archivos** (disco local, sin la
+latencia de SMB) o en un equipo de la misma red que vea la carpeta compartida.
+Los clientes ya no necesitan acceso a la carpeta.
+
+## Puesta en marcha
+
+1. Generar un token por cliente:
+
+   ```bash
+   madriguera-servidor token --nombre laravel --fuentes sisclin,sislab
+   ```
+
+   Muestra el token (se guarda en el cliente, p. ej. en el `.env` de Laravel)
+   y el bloque a pegar en la configuración. El servidor solo guarda el hash
+   SHA-256 del token.
+
+2. Añadir la sección `[servidor]` al mismo `madriguera.toml` de las fuentes
+   (ver `madriguera.ejemplo.toml`):
+
+   ```toml
+   [servidor]
+   escuchar = "0.0.0.0:8443"
+   tls = { certificado = "servidor.crt", clave = "servidor.key" }
+
+   [[servidor.clientes]]
+   nombre = "laravel"
+   token_sha256 = "…"
+   fuentes = ["sisclin", "sislab"]
+   ```
+
+3. Comprobar y arrancar:
+
+   ```bash
+   madriguera-servidor -c madriguera.toml comprobar
+   ```
+
+   ```bash
+   madriguera-servidor -c madriguera.toml
+   ```
+
+### Opciones de `[servidor]`
+
+| Opción | Por omisión | |
+|---|---|---|
+| `escuchar` | `127.0.0.1:8080` | Dirección y puerto. `0.0.0.0` para toda la red. |
+| `tls` | — | Certificado y clave en PEM. Sin TLS, datos y tokens viajan en claro. |
+| `cerrar_inactivas_segundos` | `30` | Cierra los archivos de una tabla tras ese tiempo sin uso. |
+| `max_concurrentes` | `16` | Consultas leyendo archivos a la vez; el resto espera. |
+| `max_registros` | `10000` | Máximo de registros por respuesta. |
+| `max_valores` | `1000` | Máximo de valores en una búsqueda múltiple. |
+| `sin_autenticacion` | `false` | Solo se acepta escuchando en `127.0.0.1`. |
+
+## Seguridad
+
+- **Tokens por cliente**, cada uno limitado a sus fuentes (`"*"` para todas).
+  Sin clientes configurados, el servidor no arranca salvo en `127.0.0.1` con
+  `sin_autenticacion = true`.
+- **TLS**: muy recomendable fuera de `127.0.0.1`, porque son datos clínicos. Sirve un
+  certificado de la CA interna o uno autofirmado distribuido a los clientes.
+  `comprobar` y el arranque avisan si se escucha en la red sin TLS.
+- **Solo lectura**: no hay ninguna ruta que escriba, aunque la fuente tenga
+  `modo = "escritura"`.
+- **Registro**: una línea por petición en stderr con cliente, ruta, código y
+  tiempo. No se registran los parámetros de búsqueda, porque pueden contener
+  documentos o nombres.
+- Las respuestas no incluyen rutas de archivos del servidor (salvo en
+  mensajes de error, pensados para el desarrollador del cliente).
+- Restringir el puerto en el cortafuegos a los equipos que lo usan.
+
+## Convivencia con FoxPro
+
+- Cada consulta comprueba si la tabla cambió (un `stat`) y, si cambió, la
+  vuelve a abrir: los registros que añade FoxPro aparecen en la siguiente
+  consulta.
+- Las tablas sin uso se cierran a los `cerrar_inactivas_segundos`. En Windows,
+  un archivo abierto impide a FoxPro abrirlo en exclusiva (`PACK`, `REINDEX`).
+  Para el mantenimiento basta con no hacer consultas durante ese tiempo, o
+  detener el servicio.
+- Errores `503` con `Retry-After: 1` (`ocupado`, `archivo_cambio`): un bloqueo
+  momentáneo de FoxPro o un archivo que cambió durante la lectura. Reintentar.
+
+## API
+
+Todas las rutas salvo `/salud` exigen la cabecera
+`Authorization: Bearer <token>`. Las tablas se nombran como en la carpeta, sin
+extensión y sin distinguir mayúsculas.
+
+| Ruta | |
+|---|---|
+| `GET /salud` | Estado y versión. Sin token. |
+| `GET /fuentes` | Fuentes visibles para el cliente. |
+| `GET /fuentes/{fuente}/tablas` | Nombres de las tablas. |
+| `GET /fuentes/{fuente}/tablas/{tabla}` | Campos, número de registros, diagnóstico e índices. |
+| `GET …/{tabla}/registros` | Registros por páginas: `desde`, `limite` (100), `sin_borrados`, `campos`. |
+| `GET …/{tabla}/registros/{n}` | Un registro por número (`RECNO()`). |
+| `GET …/{tabla}/buscar` | Búsqueda (ver abajo). |
+| `POST …/{tabla}/buscar` | Varias igualdades en una petición. |
+| `GET …/{tabla}/indices` | Tags del CDX. |
+| `GET …/{tabla}/validar` | Compara los índices con los datos (lee todo: diagnóstico). |
+
+### Registros
+
+```json
+{"_recno": 13, "_deleted": false, "NUM_DOC": "0000001003", "IMPORTE": "-12", "FECHA": "2026-01-13"}
+```
+
+- `_recno` es el número de registro físico; `_deleted`, el borrado lógico.
+  Los borrados se devuelven salvo con `sin_borrados=true`.
+- Números N, F e Y como **texto**, para no perder precisión (en PHP, usar
+  `bcmath` o `brick/math` si se opera con ellos). Enteros I y dobles B como
+  números JSON.
+- Fechas `AAAA-MM-DD`; fecha y hora `AAAA-MM-DDTHH:MM:SS.mmm`.
+- `null`: NULL o valor en blanco (fecha, número, lógico o memo vacíos).
+- Un dato que no se puede interpretar: `{"invalido": motivo, "bruto": hex}`.
+- `campos=NUM_DOC,FECHA` limita los campos devueltos.
+
+### Búsqueda
+
+`GET …/buscar` con `campo` **o** `tag` y uno de:
+
+| Parámetros | |
+|---|---|
+| `valor=0000012345` | Igualdad. |
+| `desde=…&hasta=…` | Rango con extremos incluidos; uno puede faltar. |
+| `prefijo=GARC` | Textos que empiezan así. |
+
+Más `modo` (`auto`, `indice`, `verificar`, `recorrido`), `sin_borrados`,
+`campos` y `limite` (1000 por omisión).
+
+- Con `campo` se usa un tag cuya expresión sea ese campo; con `tag`, la
+  expresión del tag (p. ej. `tag=NOMBRE` sobre `UPPER(NOMBRE)`).
+- Los textos se comparan como en el índice: **distinguen mayúsculas** y se
+  rellenan con espacios. Valores: números con punto, fechas `AAAA-MM-DD`,
+  lógicos `T`/`F`.
+- Cada registro encontrado por índice se comprueba contra los datos. En modo
+  `auto`, si el índice no sirve se recorre la tabla y la respuesta lo dice.
+
+```json
+{"via": "indice", "tag": "NUM_DOC", "motivo": null, "total": 4, "truncado": false, "registros": [ … ]}
+```
+
+`via` es `indice`, `verificada` o `recorrido` (con el `motivo`). Si `total`
+supera `limite`, `truncado` es `true`.
+
+`POST …/buscar` busca varios valores de una vez (por ejemplo, los documentos
+de una página de resultados):
+
+```json
+{"campo": "NUM_DOC", "valores": ["0000001000", "0000001014"], "campos": ["NOMBRE"], "sin_borrados": true}
+```
+
+Responde `{"truncado": false, "resultados": [{"valor", "via", "tag", "motivo", "registros"}, …]}`.
+Los códigos y documentos se envían siempre como texto: un número JSON perdería
+los ceros a la izquierda y se rechaza.
+
+### Errores
+
+```json
+{"error": "busqueda_invalida", "mensaje": "búsqueda no válida: número no válido: \"abc\""}
+```
+
+| Código HTTP | `error` |
+|---|---|
+| 400 | `peticion_invalida`, `busqueda_invalida`, `expresion_no_soportada` |
+| 401 | `no_autenticado` |
+| 403 | `sin_permiso` |
+| 404 | `fuente_inexistente`, `no_encontrado`, `registro_inexistente`, `sin_indice`, `tag_inexistente`, `ruta_inexistente` |
+| 409 | `nombre_ambiguo` (dos archivos que solo difieren en mayúsculas) |
+| 500 | `indice_invalido`, `indice_inconsistente`, `datos_invalidos`, `interno` |
+| 503 | `ocupado`, `archivo_cambio` (con `Retry-After`) |
+
+## Laravel
+
+`config/services.php`:
+
+```php
+'madriguera' => [
+    'url' => env('MADRIGUERA_URL'),          // https://servidor-archivos:8443
+    'token' => env('MADRIGUERA_TOKEN'),
+    'ca' => env('MADRIGUERA_CA', true),       // ruta al certificado si es autofirmado
+],
+```
+
+Un cliente pequeño:
+
+```php
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Support\Facades\Http;
+
+class Madriguera
+{
+    private function http(): PendingRequest
+    {
+        return Http::baseUrl(config('services.madriguera.url'))
+            ->withToken(config('services.madriguera.token'))
+            ->withOptions(['verify' => config('services.madriguera.ca')])
+            ->acceptJson()
+            ->timeout(30)
+            // Bloqueos momentáneos de FoxPro: reintentar.
+            ->retry(3, 300, fn ($e) => optional($e->response ?? null)->status() === 503, throw: false);
+    }
+
+    public function buscar(string $fuente, string $tabla, array $parametros): array
+    {
+        return $this->http()
+            ->get("/fuentes/{$fuente}/tablas/{$tabla}/buscar", $parametros)
+            ->throw()
+            ->json();
+    }
+
+    public function buscarVarios(string $fuente, string $tabla, string $campo, array $valores, array $campos = []): array
+    {
+        return $this->http()
+            ->post("/fuentes/{$fuente}/tablas/{$tabla}/buscar", array_filter([
+                'campo' => $campo,
+                'valores' => array_map('strval', $valores),
+                'campos' => $campos,
+                'sin_borrados' => true,
+            ]))
+            ->throw()
+            ->json('resultados');
+    }
+}
+```
+
+```php
+$b = app(Madriguera::class)->buscar('sisclin', 'sc0011', [
+    'campo' => 'NUM_DOC',
+    'valor' => '0000012345',
+    'sin_borrados' => true,
+]);
+foreach ($b['registros'] as $r) { … }
+```
+
+## Instalación en Windows
+
+El binario `madriguera-servidor.exe` no necesita nada más. Para que arranque
+con el equipo:
+
+- **Programador de tareas**: tarea «Al iniciar el sistema», con una cuenta que
+  tenga acceso de lectura a la carpeta de datos, ejecutando
+  `madriguera-servidor.exe -c C:\madriguera\madriguera.toml`.
+- O un envoltorio de servicios (NSSM, WinSW) con el mismo comando.
+
+Pendiente: servicio nativo de Windows y registro en el Visor de eventos.
+
+## Pendiente
+
+- Protocolo PostgreSQL (consultas SQL desde psql, DBeaver o la conexión
+  `pgsql` de Laravel).
+- Permisos por campo (ocultar columnas sensibles a ciertos clientes).
+- Exportaciones grandes en streaming (JSONL, Arrow IPC).
+- Servicio nativo de Windows.

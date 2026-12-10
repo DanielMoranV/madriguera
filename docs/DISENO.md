@@ -82,7 +82,7 @@ archivos.
 | Librería Python (PyO3, wheels Windows/Linux) | ETL, FastAPI; resultados en Arrow | **fase 3** (`crates/madriguera-py`) |
 | API en C (cdylib + header) | .NET, Go, otros lenguajes | pendiente |
 | Servidor LAN: protocolo PostgreSQL | SQL de lectura desde psql, DBeaver, Power BI, psycopg | pendiente |
-| Servidor LAN: HTTP/JSON | Búsquedas puntuales, estado, salud; más adelante, escritura | pendiente |
+| Servidor LAN: HTTP/JSON | Búsquedas puntuales, estado, salud; más adelante, escritura | **fase 4** (`madriguera-servidor`, ver [SERVIDOR.md](SERVIDOR.md)) |
 | Servidor LAN: Arrow Flight | Transferencias masivas | opcional |
 
 **Escritura remota.** No por SQL libre, sino con una API explícita: localización
@@ -124,7 +124,13 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      leen sin copiar. Lee sin el GIL.
    - *Pendiente:* relaciones del DBC y declaradas; proveedor de tablas para
      DataFusion (SQL con filtros que usen los índices).
-4. **Servidor LAN.** Protocolo PostgreSQL y HTTP.
+4. **Servidor LAN.**
+   - *Hecho:* HTTP/JSON de solo lectura (`madriguera-servidor`): tokens por
+     cliente con permisos por fuente, TLS, búsquedas simples y múltiples,
+     paginación, caché de tablas con cierre por inactividad y límite de
+     consultas concurrentes. Ver [SERVIDOR.md](SERVIDOR.md).
+   - *Pendiente:* protocolo PostgreSQL, permisos por campo, exportaciones en
+     streaming, servicio nativo de Windows.
 5. **Escritura en carpeta de pruebas, sin concurrencia.** Alta, cambio y baja
    lógica manteniendo CDX y FPT; validada abriendo las tablas en VFP.
 6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP,

@@ -764,3 +764,66 @@ impl Tabla {
 fn hex(b: &[u8]) -> String {
     crate::dbf::valor_hex(b)
 }
+
+// ------------------------------------------------------------- valores en texto
+
+impl Tabla {
+    /// Tipo de la expresión sobre la que se buscaría: el del campo o el de la
+    /// expresión del tag. Sirve para interpretar valores escritos como texto
+    /// (línea de comandos, parámetros HTTP) con [`valor_desde_texto`].
+    pub fn tipo_busqueda(&self, sobre: Sobre<'_>) -> Resultado<Tipo> {
+        match sobre {
+            Sobre::Campo(c) => {
+                let campo = self
+                    .esquema()
+                    .campos()
+                    .iter()
+                    .find(|x| x.nombre.eq_ignore_ascii_case(c))
+                    .ok_or_else(|| Error::BusquedaInvalida(format!("no existe el campo {c}")))?;
+                Ok(Expresion::compilar(&campo.nombre, self.cabecera(), self.codepage())?.tipo())
+            }
+            Sobre::Tag(nombre) => {
+                let indice = self.indice_compartido()?.ok_or_else(|| {
+                    Error::BusquedaInvalida("la tabla no tiene índice CDX".into())
+                })?;
+                let tag = indice
+                    .tag(nombre)
+                    .ok_or_else(|| Error::BusquedaInvalida(format!("no existe el tag {nombre}")))?;
+                match &tag.expresion {
+                    Ok(e) => Ok(e.tipo()),
+                    Err(e) => Err(Error::BusquedaInvalida(format!(
+                        "la expresión del tag {nombre} no se puede evaluar: {e}"
+                    ))),
+                }
+            }
+        }
+    }
+}
+
+/// Interpreta un texto como valor de búsqueda de tipo `tipo`: el texto tal
+/// cual, números con punto decimal, fechas `AAAA-MM-DD`, fecha y hora
+/// `AAAA-MM-DDTHH:MM:SS` y lógicos `T`/`F`.
+pub fn valor_desde_texto(tipo: Tipo, texto: &str) -> Resultado<Valor> {
+    let invalido = |que: &str| Error::BusquedaInvalida(format!("{que} no válido: {texto:?}"));
+    let t = texto.trim();
+    Ok(match tipo {
+        Tipo::Caracter => Valor::Texto(texto.to_string()),
+        Tipo::Numerico => Valor::Numero(
+            t.parse::<rust_decimal::Decimal>()
+                .map_err(|_| invalido("número"))?,
+        ),
+        Tipo::Fecha => Valor::Fecha(
+            chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d")
+                .map_err(|_| invalido("fecha (AAAA-MM-DD)"))?,
+        ),
+        Tipo::FechaHora => Valor::FechaHora(
+            chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S")
+                .map_err(|_| invalido("fecha y hora (AAAA-MM-DDTHH:MM:SS)"))?,
+        ),
+        Tipo::Logico => match t.to_ascii_uppercase().as_str() {
+            "T" | "Y" | ".T." | "TRUE" | "S" => Valor::Logico(true),
+            "F" | "N" | ".F." | "FALSE" => Valor::Logico(false),
+            _ => return Err(invalido("lógico (T o F)")),
+        },
+    })
+}
