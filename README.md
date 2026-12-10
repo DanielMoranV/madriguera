@@ -9,7 +9,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 
 ## Estado
 
-**Fase 5a: primeras escrituras, en fuentes de pruebas.**
+**Fase 5b: escritura de memos, en fuentes de pruebas, validada contra VFP 9.**
 
 | | |
 |---|---|
@@ -23,7 +23,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas |
 | Servidor | `madriguera-servidor`: API JSON de solo lectura con tokens, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
 | SQL | protocolo PostgreSQL (DataFusion) en el servidor: psql, DBeaver, Laravel `pgsql`, pandas; filtros por índice |
-| Escritura (fase 5a) | solo en fuentes de pruebas: cambio de campos no indexados, baja y recuperación lógica; simulación por omisión y auditoría. Altas, memos y CDX, pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
+| Escritura (fases 5a y 5b) | solo en fuentes de pruebas: cambio de campos no indexados y de memos `M`, baja y recuperación lógica; simulación por omisión y auditoría. Altas y CDX, pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
 | DBC | lectura de triggers y reglas para proteger la escritura; relaciones y nombres largos pendientes |
 
 Las decisiones de diseño salen de un sistema real en producción; están en
@@ -108,15 +108,24 @@ Sin `--aplicar` solo se muestra el antes y el después:
 ./target/release/madriguera cambiar ventas_prueba.clientes --recno 42 --poner TELEFONO=999888777 --aplicar
 ```
 
+Un memo largo o con saltos de línea, desde un archivo UTF-8 (en un memo
+binario, los bytes tal cual):
+
+```bash
+./target/release/madriguera cambiar ventas_prueba.clientes --recno 42 --poner-archivo OBSERVACION=nota.txt --aplicar
+```
+
 ```bash
 ./target/release/madriguera borrar ventas_prueba.clientes --recno 42 --aplicar
 ```
 
 `--donde` debe identificar exactamente un registro. `CAMPO=` deja el campo en
-blanco y `CAMPO=NULL` lo pone a NULL. Cada escritura se añade a
-`madriguera-auditoria.jsonl` junto al archivo de configuración. Se rechazan,
-sin escribir nada, los campos que usa algún índice, los memos, y las tablas
-cuyo DBC tiene triggers o reglas que VFP ejecutaría.
+blanco (en un memo, sin memo) y `CAMPO=NULL` lo pone a NULL. Cada escritura se
+añade a `madriguera-auditoria.jsonl` junto al archivo de configuración. Se
+rechazan, sin escribir nada, los campos que usa algún índice, los campos
+general y blob, y las tablas cuyo DBC tiene triggers o reglas que VFP
+ejecutaría. Los memos se escriben como VFP: en el sitio si caben en sus
+bloques, al final del FPT si no.
 
 ### Como librería
 

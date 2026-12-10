@@ -1,5 +1,6 @@
-//! Escritura en fuentes de pruebas (fase 5a): cambios de campos no
-//! indexados, bajas y recuperaciones, y todo lo que se debe rechazar.
+//! Escritura en fuentes de pruebas (fases 5a y 5b): cambios de campos no
+//! indexados y de memos, bajas y recuperaciones, y todo lo que se debe
+//! rechazar.
 
 mod comun;
 
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use chrono::{Datelike, NaiveDate};
 use comun::cdx::{ConstructorCdx, TagDef};
 use comun::{ConstructorDbf, ConstructorFpt};
-use madriguera::dbf::{TABLA_CDX, TABLA_DBC};
+use madriguera::dbf::{TABLA_CDX, TABLA_DBC, TABLA_MEMO};
 use madriguera::{Configuracion, Ejecucion, Error, Escritor, Tabla, Valor};
 use rust_decimal::Decimal;
 
@@ -435,7 +436,7 @@ fn nulos_en_nullflags() {
 }
 
 #[test]
-fn memos_y_autoincrementales_no_se_cambian() {
+fn autoincrementales_y_memos_sin_fpt_no_se_cambian() {
     let e = Entorno::nuevo();
     ConstructorDbf::vfp()
         .campo("NOTA", b'M', 4, 0)
@@ -444,7 +445,7 @@ fn memos_y_autoincrementales_no_se_cambian() {
         .registro(b' ', &[&[0; 4], &[1, 0, 0, 0], b"a"])
         .escribir(&e.carpeta(), "memo.dbf");
     let mut w = e.abrir("memo");
-    assert!(w.campos_bloqueados()["NOTA"].contains("memo"));
+    assert!(w.campos_bloqueados()["NOTA"].contains("no se encontró el archivo memo"));
     assert!(w.campos_bloqueados()["ID"].contains("autoincremental"));
     sin_permiso(w.cambiar(1, &[("ID", Valor::Entero(5))], None, Ejecucion::Aplicar));
     assert!(
@@ -452,6 +453,276 @@ fn memos_y_autoincrementales_no_se_cambian() {
             .unwrap()
             .escrito
     );
+}
+
+// ----------------------------------------------------------------- memos
+
+/// Tabla con memo: registro 1 con un memo de un bloque (8), registro 2 con
+/// uno de dos bloques (9-10), registro 3 sin memo. Bloques de 64 bytes.
+fn tabla_con_memos(dir: &Path) -> (PathBuf, PathBuf) {
+    let mut fpt = ConstructorFpt::nuevo(64);
+    let b1 = fpt.agregar(1, b"corto");
+    let b2 = fpt.agregar(1, &[b'x'; 100]);
+    assert_eq!((b1, b2), (8, 9));
+    let ruta_fpt = fpt.escribir(dir, "notas.fpt");
+    let mut t = ConstructorDbf::vfp()
+        .campo("COD", b'C', 2, 0)
+        .campo("NOTA", b'M', 4, 0);
+    t.flags = TABLA_MEMO;
+    let ruta = t
+        .registro(b' ', &[b"01", &b1.to_le_bytes()])
+        .registro(b' ', &[b"02", &b2.to_le_bytes()])
+        .registro(b' ', &[b"03", &[0; 4]])
+        .escribir(dir, "notas.dbf");
+    (ruta, ruta_fpt)
+}
+
+fn puntero(ruta: &Path, numero: u32) -> u32 {
+    let t = Tabla::abrir(ruta).unwrap();
+    let nota = t
+        .cabecera()
+        .campos
+        .iter()
+        .find(|c| c.nombre == "NOTA")
+        .unwrap();
+    let o = t.cabecera().longitud_cabecera
+        + (numero as usize - 1) * t.cabecera().longitud_registro
+        + nota.desplazamiento;
+    let b = std::fs::read(ruta).unwrap();
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+fn siguiente_libre(fpt: &Path) -> u32 {
+    let b = std::fs::read(fpt).unwrap();
+    u32::from_be_bytes(b[0..4].try_into().unwrap())
+}
+
+fn nota(ruta: &Path, numero: u32) -> Valor {
+    Tabla::abrir(ruta)
+        .unwrap()
+        .registro(numero)
+        .unwrap()
+        .valor("NOTA")
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn memo_en_el_sitio_si_cabe() {
+    let e = Entorno::nuevo();
+    let (ruta, fpt) = tabla_con_memos(&e.carpeta());
+    let dbf_antes = std::fs::read(&ruta).unwrap();
+    let fpt_antes = std::fs::read(&fpt).unwrap();
+    let mut w = e.abrir("notas");
+    assert!(!w.campos_bloqueados().contains_key("NOTA"));
+
+    // 56 bytes es lo máximo que cabe en un bloque de 64.
+    let largo = "y".repeat(56);
+    let c = w
+        .cambiar(1, &[("NOTA", texto(&largo))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert!(c.escrito);
+    assert_eq!(c.despues.valor("NOTA"), Some(&texto(&largo)));
+    assert_eq!(puntero(&ruta, 1), 8);
+    assert_eq!(nota(&ruta, 1), texto(&largo));
+    let fpt_despues = std::fs::read(&fpt).unwrap();
+    assert_eq!(fpt_despues.len(), fpt_antes.len());
+    // Solo cambia el bloque 8; el registro no cambia (salvo la fecha).
+    assert_eq!(
+        bytes_distintos(&fpt_antes, &fpt_despues).first(),
+        Some(&(8 * 64 + 7))
+    );
+    assert!(bytes_distintos(&fpt_antes, &fpt_despues)
+        .iter()
+        .all(|&i| (8 * 64..9 * 64).contains(&i)));
+    assert!(bytes_distintos(&dbf_antes, &std::fs::read(&ruta).unwrap())
+        .iter()
+        .all(|&i| (1..4).contains(&i)));
+
+    // Más corto en un memo de dos bloques: sigue en el sitio y, como VFP,
+    // solo se escriben cabecera y datos; el resto de las x se queda.
+    w.cambiar(2, &[("NOTA", texto("breve"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(puntero(&ruta, 2), 9);
+    assert_eq!(nota(&ruta, 2), texto("breve"));
+    let f = std::fs::read(&fpt).unwrap();
+    assert_eq!(&f[9 * 64..9 * 64 + 16], b"\0\0\0\x01\0\0\0\x05brevexxx");
+    assert_eq!(f[9 * 64 + 107], b'x');
+    assert_eq!(siguiente_libre(&fpt), 11);
+}
+
+#[test]
+fn memo_al_final_si_no_cabe() {
+    let e = Entorno::nuevo();
+    let (ruta, fpt) = tabla_con_memos(&e.carpeta());
+    let mut w = e.abrir("notas");
+    assert_eq!(siguiente_libre(&fpt), 11);
+
+    let largo = "z".repeat(57);
+    w.cambiar(1, &[("NOTA", texto(&largo))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(puntero(&ruta, 1), 11);
+    assert_eq!(siguiente_libre(&fpt), 13);
+    assert_eq!(std::fs::metadata(&fpt).unwrap().len(), 13 * 64);
+    assert_eq!(nota(&ruta, 1), texto(&largo));
+
+    // Sin memo → memo nuevo al final.
+    w.cambiar(3, &[("NOTA", texto("nuevo"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(puntero(&ruta, 3), 13);
+    assert_eq!(siguiente_libre(&fpt), 14);
+    assert_eq!(nota(&ruta, 3), texto("nuevo"));
+    // Los demás siguen intactos.
+    assert_eq!(nota(&ruta, 2), texto(&"x".repeat(100)));
+}
+
+#[test]
+fn memo_vacio_deja_el_puntero_a_cero() {
+    let e = Entorno::nuevo();
+    let (ruta, fpt) = tabla_con_memos(&e.carpeta());
+    let fpt_antes = std::fs::read(&fpt).unwrap();
+    let mut w = e.abrir("notas");
+    w.cambiar(2, &[("NOTA", Valor::Vacio)], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(puntero(&ruta, 2), 0);
+    assert_eq!(nota(&ruta, 2), Valor::Vacio);
+    assert_eq!(std::fs::read(&fpt).unwrap(), fpt_antes);
+    // Vacío otra vez: nada que escribir.
+    assert!(
+        !w.cambiar(2, &[("NOTA", texto(""))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+}
+
+#[test]
+fn memo_igual_o_simulado_no_escribe() {
+    let e = Entorno::nuevo();
+    let (ruta, fpt) = tabla_con_memos(&e.carpeta());
+    let dbf_antes = std::fs::read(&ruta).unwrap();
+    let fpt_antes = std::fs::read(&fpt).unwrap();
+    let mut w = e.abrir("notas");
+    let c = w
+        .cambiar(1, &[("NOTA", texto("corto"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert!(!c.escrito);
+    let c = w
+        .cambiar(
+            1,
+            &[("NOTA", texto(&"q".repeat(300)))],
+            None,
+            Ejecucion::Simular,
+        )
+        .unwrap();
+    assert!(!c.escrito);
+    assert_eq!(c.antes.valor("NOTA"), Some(&texto("corto")));
+    assert_eq!(c.despues.valor("NOTA"), Some(&texto(&"q".repeat(300))));
+    assert_eq!(std::fs::read(&ruta).unwrap(), dbf_antes);
+    assert_eq!(std::fs::read(&fpt).unwrap(), fpt_antes);
+}
+
+#[test]
+fn memo_con_campos_normales_a_la_vez() {
+    let e = Entorno::nuevo();
+    let (ruta, _) = tabla_con_memos(&e.carpeta());
+    let mut w = e.abrir("notas");
+    w.cambiar(
+        3,
+        &[("COD", texto("33")), ("NOTA", texto("con código"))],
+        None,
+        Ejecucion::Aplicar,
+    )
+    .unwrap();
+    let r = Tabla::abrir(&ruta).unwrap().registro(3).unwrap();
+    assert_eq!(r.valor("COD"), Some(&texto("33")));
+    assert_eq!(r.valor("NOTA"), Some(&texto("con código")));
+}
+
+#[test]
+fn memo_nulo_conserva_el_puntero() {
+    let e = Entorno::nuevo();
+    let mut fpt = ConstructorFpt::nuevo(64);
+    let b = fpt.agregar(1, b"antes");
+    fpt.escribir(&e.carpeta(), "nn.fpt");
+    let mut t = ConstructorDbf::vfp()
+        .campo_flags("NOTA", b'M', 4, 0, 0x02)
+        .campo_flags("_NullFlags", b'0', 1, 0, 0x05);
+    t.flags = TABLA_MEMO;
+    let ruta = t
+        .registro(b' ', &[&b.to_le_bytes(), &[0]])
+        .escribir(&e.carpeta(), "nn.dbf");
+    let mut w = e.abrir("nn");
+    w.cambiar(1, &[("NOTA", Valor::Nulo)], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(nota(&ruta, 1), Valor::Nulo);
+    assert_eq!(puntero(&ruta, 1), b);
+    // Y de NULL a texto: se apaga el bit y el memo cabe en su bloque.
+    w.cambiar(1, &[("NOTA", texto("después"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(nota(&ruta, 1), texto("después"));
+    assert_eq!(puntero(&ruta, 1), b);
+}
+
+#[test]
+fn memo_binario_y_general() {
+    let e = Entorno::nuevo();
+    let mut fpt = ConstructorFpt::nuevo(64);
+    fpt.agregar(1, b"x");
+    fpt.escribir(&e.carpeta(), "bin.fpt");
+    let mut t = ConstructorDbf::vfp()
+        .campo_flags("DATOS", b'M', 4, 0, 0x04)
+        .campo("FOTO", b'G', 4, 0);
+    t.flags = TABLA_MEMO;
+    let ruta = t
+        .registro(b' ', &[&[0; 4], &[0; 4]])
+        .escribir(&e.carpeta(), "bin.dbf");
+    let mut w = e.abrir("bin");
+    assert!(w.campos_bloqueados()["FOTO"].contains("general o blob"));
+    sin_permiso(w.cambiar(
+        1,
+        &[("FOTO", Valor::Binario(vec![1]))],
+        None,
+        Ejecucion::Aplicar,
+    ));
+    assert!(matches!(
+        w.cambiar(1, &[("DATOS", texto("a"))], None, Ejecucion::Aplicar),
+        Err(Error::ValorNoValido { .. })
+    ));
+    w.cambiar(
+        1,
+        &[("DATOS", Valor::Binario(vec![0, 1, 0xFF]))],
+        None,
+        Ejecucion::Aplicar,
+    )
+    .unwrap();
+    assert_eq!(
+        Tabla::abrir(&ruta)
+            .unwrap()
+            .registro(1)
+            .unwrap()
+            .valor("DATOS"),
+        Some(&Valor::Binario(vec![0, 1, 0xFF]))
+    );
+}
+
+#[test]
+fn fpt_incoherente_no_se_amplia() {
+    let e = Entorno::nuevo();
+    let (ruta, fpt) = tabla_con_memos(&e.carpeta());
+    // Datos más allá del siguiente bloque libre: otro proceso pudo escribir.
+    let mut b = std::fs::read(&fpt).unwrap();
+    b.extend_from_slice(&[7; 64]);
+    std::fs::write(&fpt, &b).unwrap();
+    let dbf_antes = std::fs::read(&ruta).unwrap();
+    let mut w = e.abrir("notas");
+    let m = sin_permiso(w.cambiar(3, &[("NOTA", texto("nuevo"))], None, Ejecucion::Aplicar));
+    assert!(m.contains("no es coherente"), "{m}");
+    assert_eq!(std::fs::read(&ruta).unwrap(), dbf_antes);
+    assert_eq!(std::fs::read(&fpt).unwrap(), b);
+    // En el sitio sí se puede: no amplía el archivo.
+    w.cambiar(1, &[("NOTA", texto("cabe"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(nota(&ruta, 1), texto("cabe"));
 }
 
 // ------------------------------------------------------------------- DBC

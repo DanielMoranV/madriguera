@@ -126,13 +126,22 @@ enum Comando {
     ///
     /// Los valores se escriben como en `buscar` (fechas AAAA-MM-DD, lógicos
     /// T/F...); `CAMPO=` deja el campo en blanco y `CAMPO=NULL` lo pone a NULL.
+    /// En un memo, `CAMPO=` lo deja sin memo.
     Cambiar {
         tabla: String,
         #[command(flatten)]
         localizar: Localizar,
         /// CAMPO=valor; se puede repetir.
-        #[arg(long = "poner", required = true, value_name = "CAMPO=VALOR")]
+        #[arg(
+            long = "poner",
+            value_name = "CAMPO=VALOR",
+            required_unless_present = "poner_archivo"
+        )]
         poner: Vec<String>,
+        /// CAMPO=ruta: el contenido de un archivo para un memo (texto UTF-8;
+        /// en un memo binario, los bytes tal cual). Se puede repetir.
+        #[arg(long = "poner-archivo", value_name = "CAMPO=RUTA")]
+        poner_archivo: Vec<String>,
         #[command(flatten)]
         aplicar: Aplicar,
     },
@@ -372,9 +381,16 @@ fn ejecutar(cli: Cli) -> Res<()> {
         Comando::Cambiar {
             tabla,
             localizar,
-            poner,
+            mut poner,
+            poner_archivo,
             aplicar,
         } => {
+            // Los archivos se leen antes de abrir nada; se marcan con un
+            // prefijo que no puede aparecer en un nombre de campo.
+            for p in poner_archivo {
+                let (c, ruta) = partir_asignacion(&p)?;
+                poner.push(format!("{c}={PREFIJO_ARCHIVO}{ruta}"));
+            }
             let ruta_config = ruta_config(cli.config.as_deref());
             escribir(
                 &tabla,
@@ -509,13 +525,42 @@ fn partir_asignacion(s: &str) -> Res<(&str, &str)> {
         .ok_or_else(|| format!("{s:?} no tiene la forma CAMPO=valor").into())
 }
 
+/// Marca interna de `--poner-archivo` dentro de la lista de asignaciones.
+const PREFIJO_ARCHIVO: &str = "\u{0}archivo:";
+
 /// Interpreta un valor escrito en la línea de comandos para un campo.
 fn valor_para(t: &Tabla, campo: &str, texto: &str) -> Res<Valor> {
+    let def = t
+        .cabecera()
+        .campos
+        .iter()
+        .find(|c| c.nombre.eq_ignore_ascii_case(campo) && !c.es_sistema());
+    let es_memo = def.is_some_and(|c| c.tipo.usa_memo());
+    let binario = def.is_some_and(|c| c.es_binario());
+    if let Some(ruta) = texto.strip_prefix(PREFIJO_ARCHIVO) {
+        if !es_memo {
+            return Err(format!("--poner-archivo solo sirve para memos; {campo} no lo es").into());
+        }
+        let bytes = std::fs::read(ruta).map_err(|e| format!("{ruta}: {e}"))?;
+        return Ok(if binario {
+            Valor::Binario(bytes)
+        } else {
+            Valor::Texto(
+                String::from_utf8(bytes).map_err(|_| format!("{ruta}: el texto no es UTF-8"))?,
+            )
+        });
+    }
     if texto.is_empty() {
         return Ok(Valor::Vacio);
     }
     if texto == "NULL" {
         return Ok(Valor::Nulo);
+    }
+    if es_memo {
+        if binario {
+            return Err(format!("{campo} es un memo binario: usar --poner-archivo").into());
+        }
+        return Ok(Valor::Texto(texto.to_string()));
     }
     let tipo = t.tipo_busqueda(Sobre::Campo(campo))?;
     Ok(valor_desde_texto(tipo, texto)?)

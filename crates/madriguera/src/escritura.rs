@@ -1,18 +1,25 @@
-//! Escritura en tablas de pruebas, sin concurrencia (fase 5a).
+//! Escritura en tablas de pruebas, sin concurrencia (fases 5a y 5b).
 //!
 //! Solo se escribe lo que no obliga a mantener nada más:
 //!
 //! - **cambios** de campos que no aparecen en ninguna expresión ni filtro de
-//!   índice, ni tienen regla en el DBC;
+//!   índice, ni tienen regla en el DBC, incluidos los memos `M` (fase 5b);
 //! - **baja lógica** (`DELETE`) y **recuperación** (`RECALL`).
 //!
 //! Todo lo demás se rechaza con [`Error::EscrituraNoPermitida`] antes de
-//! escribir: campos indexados (el CDX quedaría desactualizado), memos, tablas
-//! cuyo DBC tiene triggers o reglas que VFP ejecutaría y el motor no.
+//! escribir: campos indexados (el CDX quedaría desactualizado), campos general
+//! y blob, tablas cuyo DBC tiene triggers o reglas que VFP ejecutaría y el
+//! motor no.
 //!
-//! Orden de escritura (ver `docs/LECCIONES.md`, 17): el registro, `fsync`, la
-//! fecha de la cabecera, `fsync`. No se tocan el contador de registros ni el
-//! `0x1A` final.
+//! Orden de escritura (ver `docs/LECCIONES.md`, 17): los memos, `fsync`, el
+//! registro, `fsync`, la fecha de la cabecera, `fsync`. No se tocan el
+//! contador de registros ni el `0x1A` final.
+//!
+//! Memos, como VFP: un memo vacío deja el puntero a 0; si el texto nuevo cabe
+//! en los bloques que ya ocupa el viejo, se sobrescribe en el sitio (solo
+//! cabecera y datos: los restos del viejo se quedan); si no, se
+//! añade al final del FPT (datos, `fsync`, siguiente bloque libre de la
+//! cabecera, `fsync`) y el registro apunta al bloque nuevo.
 //!
 //! Solo se abre desde una fuente en modo escritura
 //! ([`crate::fuentes::Fuente::abrir_escritura`]), que a su vez exige ser copia
@@ -25,13 +32,14 @@ use chrono::{Datelike, Local, NaiveDate};
 
 use crate::codepage::Codepage;
 use crate::dbc::{propiedad, Dbc};
-use crate::dbf::codificar::codificar;
+use crate::dbf::codificar::{codificar, datos_memo};
 use crate::dbf::{
     OpcionesApertura, Registro, Tabla, TipoCampo, Valor, BANDERA_ACTIVO, BANDERA_BORRADO,
 };
 use crate::error::{Error, Resultado};
 use crate::es::{ArchivoEscritura, Origen};
 use crate::indice::Indice;
+use crate::memo::{bloque_fpt, bloques_fpt, FormatoMemo, CABECERA_FPT, TIPO_FPT_TEXTO};
 
 /// Simular (calcular el resultado sin tocar el archivo) o aplicar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +101,18 @@ pub struct Escritor {
     bloqueo_bajas: Option<String>,
     /// Campo (en mayúsculas) → motivo por el que no se puede cambiar.
     bloqueo_campos: BTreeMap<String, String>,
+    /// FPT abierto para escribir, si la tabla tiene memos escribibles.
+    memo: Option<Arc<ArchivoEscritura>>,
+    /// Por qué no se pueden escribir los memos de la tabla, si es el caso.
+    motivo_memo: Option<String>,
+}
+
+/// Un memo que hay que escribir antes que el registro.
+struct MemoPendiente {
+    /// Índice del campo en la cabecera.
+    campo: usize,
+    /// Datos del memo; vacío deja el puntero a 0.
+    datos: Vec<u8>,
 }
 
 impl std::fmt::Debug for Escritor {
@@ -113,12 +133,15 @@ impl Escritor {
         let archivo = Arc::new(ArchivoEscritura::abrir(ruta)?);
         let origen: Arc<dyn Origen> = Arc::clone(&archivo) as Arc<dyn Origen>;
         let tabla = Tabla::abrir_sobre(origen, opciones)?;
+        let (memo, motivo_memo) = abrir_memo(&tabla);
         let mut e = Self {
             archivo,
             tabla,
             bloqueo_cambios: None,
             bloqueo_bajas: None,
             bloqueo_campos: BTreeMap::new(),
+            memo,
+            motivo_memo,
         };
         e.calcular_bloqueos();
         Ok(e)
@@ -154,8 +177,12 @@ impl Escritor {
             }
             let motivo = if c.es_autoinc() {
                 Some("es autoincremental")
-            } else if c.tipo.usa_memo() {
-                Some("es memo, general o blob (fase 5b)")
+            } else if matches!(c.tipo, TipoCampo::General | TipoCampo::Blob) {
+                Some("es general o blob, pendiente de verificar contra VFP")
+            } else if c.tipo == TipoCampo::Memo && c.longitud != 4 {
+                Some("memo con puntero de 10 dígitos (dBase o FoxPro 2)")
+            } else if c.tipo == TipoCampo::Memo && self.motivo_memo.is_some() {
+                self.motivo_memo.as_deref()
             } else if c.tipo.es_variable() {
                 Some("es V o Q, pendiente de verificar contra VFP")
             } else if matches!(c.tipo, TipoCampo::Desconocido(_)) {
@@ -163,8 +190,8 @@ impl Escritor {
             } else {
                 None
             };
-            if let Some(m) = motivo {
-                self.bloquear_campo(&c.nombre, m.to_string());
+            if let Some(m) = motivo.map(str::to_string) {
+                self.bloquear_campo(&c.nombre, m);
             }
         }
 
@@ -349,6 +376,7 @@ impl Escritor {
         let cab = self.tabla.cabecera();
         let codepage: Codepage = self.tabla.codepage();
         let mut nuevo = antes_crudo.clone();
+        let mut memos = Vec::new();
         let mut vistos = HashSet::new();
         for (nombre, valor) in campos {
             let clave = nombre.to_ascii_uppercase();
@@ -365,12 +393,36 @@ impl Escritor {
             if let Some(m) = self.bloqueo_campos.get(&clave) {
                 return Err(self.no_permitida(format!("el campo {clave} no se puede cambiar: {m}")));
             }
-            let cod = codificar(campo, valor, codepage).map_err(|motivo| Error::ValorNoValido {
+            let no_valido = |motivo| Error::ValorNoValido {
                 campo: clave.clone(),
                 motivo,
-            })?;
-            // Con NULL, VFP deja el contenido del campo como estaba.
-            if !cod.nulo {
+            };
+            let cod = if campo.tipo.usa_memo() && !matches!(valor, Valor::Nulo) {
+                let datos = datos_memo(campo, valor, codepage).map_err(no_valido)?;
+                // Sin cambio de contenido no se toca el FPT. Un memo viejo
+                // ilegible cuenta como distinto: se escribe uno nuevo.
+                let viejo = self.tabla.memo_crudo(&antes_crudo, &clave).ok().flatten();
+                if viejo.unwrap_or_default() != datos {
+                    let indice = cab
+                        .campos
+                        .iter()
+                        .position(|c| c.nombre == clave)
+                        .expect("campo encontrado arriba");
+                    memos.push(MemoPendiente {
+                        campo: indice,
+                        datos,
+                    });
+                }
+                crate::dbf::codificar::Codificado {
+                    bytes: Vec::new(),
+                    nulo: false,
+                }
+            } else {
+                codificar(campo, valor, codepage).map_err(no_valido)?
+            };
+            // Con NULL, VFP deja el contenido del campo como estaba; en un
+            // memo, el puntero lo pone `terminar`.
+            if !cod.nulo && !cod.bytes.is_empty() {
                 nuevo[campo.desplazamiento..campo.desplazamiento + campo.longitud]
                     .copy_from_slice(&cod.bytes);
             }
@@ -398,7 +450,7 @@ impl Escritor {
                 _ => {}
             }
         }
-        self.terminar(numero, antes_crudo, antes, nuevo, ejecucion)
+        self.terminar(numero, antes_crudo, antes, nuevo, memos, ejecucion)
     }
 
     /// Baja lógica (`DELETE`). Si ya estaba borrado no escribe nada.
@@ -442,7 +494,7 @@ impl Escritor {
         if cambia {
             nuevo[0] = bandera;
         }
-        self.terminar(numero, antes_crudo, antes, nuevo, ejecucion)
+        self.terminar(numero, antes_crudo, antes, nuevo, Vec::new(), ejecucion)
     }
 
     /// Lee el registro y comprueba lo esperado.
@@ -472,11 +524,25 @@ impl Escritor {
         numero: u32,
         antes_crudo: Vec<u8>,
         antes: Registro,
-        nuevo: Vec<u8>,
+        mut nuevo: Vec<u8>,
+        memos: Vec<MemoPendiente>,
         ejecucion: Ejecucion,
     ) -> Resultado<Cambio> {
-        let despues = self.tabla.decodificar(numero, &nuevo)?;
-        let hay_cambio = nuevo != antes_crudo;
+        let mut despues = self.tabla.decodificar(numero, &nuevo)?;
+        // Los memos nuevos aún no están en el FPT: su valor sale de los datos.
+        for m in &memos {
+            let campo = &self.tabla.cabecera().campos[m.campo];
+            if let Some(i) = despues.esquema().posicion(&campo.nombre) {
+                despues.valores[i] = if m.datos.is_empty() {
+                    Valor::Vacio
+                } else if campo.es_binario() {
+                    Valor::Binario(m.datos.clone())
+                } else {
+                    Valor::Texto(self.tabla.codepage().decodificar(&m.datos))
+                };
+            }
+        }
+        let hay_cambio = nuevo != antes_crudo || !memos.is_empty();
         if ejecucion == Ejecucion::Simular || !hay_cambio {
             return Ok(Cambio {
                 numero,
@@ -494,9 +560,19 @@ impl Escritor {
                 motivo: "otro proceso escribió el registro mientras se preparaba el cambio".into(),
             });
         }
-        self.archivo
-            .escribir_en(self.tabla.offset(numero), &nuevo)?;
-        self.archivo.sincronizar()?;
+        for m in &memos {
+            let campo = &self.tabla.cabecera().campos[m.campo];
+            let rango = campo.desplazamiento..campo.desplazamiento + campo.longitud;
+            let viejo =
+                u32::from_le_bytes(nuevo[rango.clone()].try_into().expect("puntero de 4 bytes"));
+            let bloque = self.escribir_memo(viejo, &m.datos)?;
+            nuevo[rango].copy_from_slice(&bloque.to_le_bytes());
+        }
+        if nuevo != antes_crudo {
+            self.archivo
+                .escribir_en(self.tabla.offset(numero), &nuevo)?;
+            self.archivo.sincronizar()?;
+        }
         self.actualizar_fecha(Local::now().date_naive())?;
         self.tabla.refrescar()?;
         Ok(Cambio {
@@ -505,6 +581,58 @@ impl Escritor {
             despues,
             escrito: true,
         })
+    }
+
+    /// Escribe un memo y devuelve el bloque al que debe apuntar el registro.
+    /// `viejo` es el bloque al que apunta ahora (0 si no tiene memo).
+    fn escribir_memo(&self, viejo: u32, datos: &[u8]) -> Resultado<u32> {
+        if datos.is_empty() {
+            return Ok(0);
+        }
+        let Some(fpt) = &self.memo else {
+            return Err(self.no_permitida("la tabla no tiene un FPT escribible".into()));
+        };
+        let mut cab = [0u8; 8];
+        fpt.leer_exacto(0, &mut cab)?;
+        let siguiente = u32::from_be_bytes([cab[0], cab[1], cab[2], cab[3]]);
+        let bs = u32::from(u16::from_be_bytes([cab[6], cab[7]]));
+        if bs == 0 {
+            return Err(self.no_permitida("el FPT tiene tamaño de bloque 0".into()));
+        }
+        let necesarios = bloques_fpt(datos.len(), bs);
+        let bytes = bloque_fpt(TIPO_FPT_TEXTO, datos, bs);
+
+        // En el sitio, si cabe en los bloques del memo viejo.
+        if viejo != 0 && viejo < siguiente {
+            let mut cv = [0u8; 8];
+            if fpt.leer_en(u64::from(viejo) * u64::from(bs), &mut cv)? == 8 {
+                let largo_viejo = u32::from_be_bytes([cv[4], cv[5], cv[6], cv[7]]) as usize;
+                let ocupados = bloques_fpt(largo_viejo, bs);
+                if necesarios <= ocupados && u64::from(viejo) + ocupados <= u64::from(siguiente) {
+                    // Como VFP: solo cabecera y datos; lo que sobra del memo
+                    // viejo se queda en el archivo (diferencial 5b).
+                    fpt.escribir_en(u64::from(viejo) * u64::from(bs), &bytes[..8 + datos.len()])?;
+                    fpt.sincronizar()?;
+                    return Ok(viejo);
+                }
+            }
+        }
+
+        // Al final: datos, fsync, cabecera, fsync.
+        let inicio = u64::from(siguiente) * u64::from(bs);
+        let tamano = fpt.firma()?.tamano;
+        if inicio < CABECERA_FPT || tamano > inicio {
+            return Err(self.no_permitida(format!(
+                "el FPT no es coherente: siguiente bloque libre {siguiente} (offset {inicio}) y {tamano} bytes"
+            )));
+        }
+        let nuevo_siguiente = u32::try_from(u64::from(siguiente) + necesarios)
+            .map_err(|_| self.no_permitida("el FPT llegó al máximo de bloques".into()))?;
+        fpt.escribir_en(inicio, &bytes)?;
+        fpt.sincronizar()?;
+        fpt.escribir_en(0, &nuevo_siguiente.to_be_bytes())?;
+        fpt.sincronizar()?;
+        Ok(siguiente)
     }
 
     /// Fecha de última actualización de la cabecera, como VFP: año % 100.
@@ -517,6 +645,38 @@ impl Escritor {
             self.archivo.sincronizar()?;
         }
         Ok(())
+    }
+}
+
+/// Abre el FPT para escribir, o explica por qué sus memos no se pueden
+/// cambiar.
+fn abrir_memo(tabla: &Tabla) -> (Option<Arc<ArchivoEscritura>>, Option<String>) {
+    let hay_memos = tabla
+        .cabecera()
+        .campos
+        .iter()
+        .any(|c| c.tipo == TipoCampo::Memo);
+    if !hay_memos {
+        return (None, None);
+    }
+    let Some(m) = tabla.archivo_memo() else {
+        return (None, Some("no se encontró el archivo memo".into()));
+    };
+    if m.formato != FormatoMemo::Fpt {
+        return (None, Some("el memo es DBT (dBase), no FPT".into()));
+    }
+    if !m.anomalias.is_empty() {
+        return (
+            None,
+            Some(format!("FPT con anomalías: {}", m.anomalias.join("; "))),
+        );
+    }
+    match ArchivoEscritura::abrir(m.ruta()) {
+        Ok(a) => (Some(Arc::new(a)), None),
+        Err(e) => (
+            None,
+            Some(format!("no se pudo abrir el FPT para escribir: {e}")),
+        ),
     }
 }
 

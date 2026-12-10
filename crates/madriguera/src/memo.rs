@@ -21,6 +21,31 @@ use std::sync::Arc;
 use crate::error::Resultado;
 use crate::es::{Archivo, Origen};
 
+/// Tamaño de la cabecera de un FPT: los bloques de datos empiezan después.
+pub const CABECERA_FPT: u64 = 512;
+
+/// Tipo de bloque FPT de un memo de texto (`M`). VFP usa 1 también para los
+/// memos `NOCPTRANS`.
+pub const TIPO_FPT_TEXTO: u32 = 1;
+
+/// Bloques que ocupa un memo FPT de `largo` bytes de datos (más los 8 de su
+/// cabecera).
+pub fn bloques_fpt(largo: usize, tamano_bloque: u32) -> u64 {
+    (8 + largo as u64).div_ceil(u64::from(tamano_bloque))
+}
+
+/// Bytes de un memo FPT listos para escribir: cabecera (tipo y largo en
+/// big-endian), datos y ceros hasta completar el último bloque.
+pub fn bloque_fpt(tipo: u32, datos: &[u8], tamano_bloque: u32) -> Vec<u8> {
+    let total = bloques_fpt(datos.len(), tamano_bloque) * u64::from(tamano_bloque);
+    let mut v = Vec::with_capacity(total as usize);
+    v.extend_from_slice(&tipo.to_be_bytes());
+    v.extend_from_slice(&(datos.len() as u32).to_be_bytes());
+    v.extend_from_slice(datos);
+    v.resize(total as usize, 0);
+    v
+}
+
 /// Límite por omisión del tamaño de un memo. Un largo mayor casi siempre
 /// indica un puntero dañado, no un memo real.
 pub const LIMITE_MEMO_POR_OMISION: usize = 16 * 1024 * 1024;
@@ -218,5 +243,21 @@ impl ArchivoMemo {
             tipo: TipoMemo::Texto,
             datos,
         }))
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn bloques_de_un_memo() {
+        assert_eq!(bloques_fpt(0, 64), 1);
+        assert_eq!(bloques_fpt(56, 64), 1);
+        assert_eq!(bloques_fpt(57, 64), 2);
+        let b = bloque_fpt(TIPO_FPT_TEXTO, b"hola", 64);
+        assert_eq!(b.len(), 64);
+        assert_eq!(&b[..12], &[0, 0, 0, 1, 0, 0, 0, 4, b'h', b'o', b'l', b'a']);
+        assert!(b[12..].iter().all(|&x| x == 0));
     }
 }

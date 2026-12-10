@@ -147,7 +147,16 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      y campos `V`/`Q`. Prueba diferencial en `docs/vfp/5a_diferencial.prg`: con
      REPLACE de todos los tipos, NULL, BLANK y DELETE, el DBF y el CDX que deja
      Madriguera son idénticos a los de VFP.
-   - *5b:* memos FPT (escribir bloques nuevos, nunca reutilizar).
+   - *5b, hecha y validada byte a byte contra VFP 9:* memos `M` (texto y
+     `NOCPTRANS`) como VFP: vacío deja el puntero a 0, en el sitio si cabe en
+     los bloques del memo viejo (solo cabecera y datos; los restos del viejo
+     se quedan) y al final del FPT si no (datos, `fsync`,
+     siguiente bloque libre, `fsync`, registro). Se rechazan general, blob,
+     memos DBT o de puntero ASCII y un FPT con datos más allá del siguiente
+     bloque libre. CLI: `--poner CAMPO=texto` y `--poner-archivo CAMPO=ruta`.
+     Prueba diferencial en `docs/vfp/5b_diferencial.prg`: con memos más
+     cortos, que no caben, nuevos, vaciados, NULL, binarios y con acentos y
+     CRLF, el DBF y el FPT que deja Madriguera son idénticos a los de VFP.
    - *5c:* altas y mantenimiento del CDX (inserción y división de nodos).
 6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP,
    comprobados contra VFP real.

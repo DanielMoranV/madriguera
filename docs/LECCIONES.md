@@ -253,6 +253,31 @@ reales la mitad de los valores `T` terminan en 999. La fórmula
   vacío y el índice conserva una fecha de 2025-05-26: el CDX está
   desactualizado. `validar-indice` lo detecta con razón.
 
+### 20f. VFP reutiliza los bloques de un memo
+
+- **Qué se vio:** en los FPT de Sisclin y Sislab, entre el 94 % y el 100 % de
+  los bloques están ocupados por memos vivos. Si VFP escribiera siempre al
+  final, cada `REPLACE` dejaría el memo viejo huérfano y el porcentaje sería
+  mucho menor. Además: ningún memo tiene largo 0 (un memo vacío es puntero 0),
+  todos son de tipo 1 (también los binarios), el resto del último bloque son
+  ceros y todos los FPT usan bloques de 64 bytes.
+- **Aplicado (fase 5b):** si el memo nuevo cabe en los bloques del viejo, se
+  sobrescribe en el sitio; si no, se añade al final y se avanza el siguiente
+  bloque libre de la cabecera. Así el FPT queda como lo dejaría VFP.
+- **Riesgo aceptado:** una sobrescritura en el sitio interrumpida deja ese memo
+  a medias. Se eligió igualar a VFP antes que escribir siempre al final.
+- **Algunos FPT** (sc0004, sc0005, SC0205A) terminan unos bytes antes de
+  `siguiente × 64`: VFP no siempre rellena el último bloque. Para añadir solo
+  importa que no haya datos *después* de ese punto; si los hay, se rechaza.
+- **Confirmado con VFP 9 (`docs/vfp/5b_diferencial.prg`):** al acortar un
+  memo en el sitio VFP escribe solo la cabecera de 8 bytes y los datos; lo que
+  sobra del memo viejo se queda (`"otro"` sobre `"corto"` deja `otroo`). Al
+  añadir, rellena el último bloque con ceros. Un memo vaciado deja el puntero
+  a 0 y su bloque huérfano; NULL solo enciende el bit en `_NullFlags`.
+- **Cómo se vio:** la primera vuelta del diferencial dio el DBF idéntico y el
+  FPT distinto solo en esos restos (44 bytes), porque Madriguera rellenaba con
+  ceros. Corregido, el FPT también es idéntico.
+
 ### 20. Lo que falta comprobar
 
 - Que los rangos que bloquea el escritor sean **los mismos** que bloquea

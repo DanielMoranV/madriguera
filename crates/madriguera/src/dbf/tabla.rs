@@ -590,6 +590,11 @@ impl Tabla {
         })
     }
 
+    /// Archivo memo abierto, si la tabla tiene uno.
+    pub fn archivo_memo(&self) -> Option<&ArchivoMemo> {
+        self.memo.as_ref()
+    }
+
     /// Bytes de un memo sin decodificar, a partir de los bytes crudos del
     /// registro. `None` si el campo está vacío. Un puntero o bloque dañado, o
     /// la falta del archivo memo, es un error.

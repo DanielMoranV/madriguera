@@ -27,6 +27,27 @@ pub(crate) struct Codificado {
     pub nulo: bool,
 }
 
+/// Datos que se guardan en el FPT para un memo `M`. Vacío significa «sin
+/// memo» (puntero 0). NULL no pasa por aquí: lo resuelve [`codificar`].
+pub(crate) fn datos_memo(
+    campo: &Campo,
+    valor: &Valor,
+    codepage: Codepage,
+) -> Result<Vec<u8>, String> {
+    if campo.tipo != TipoCampo::Memo {
+        return Err("solo se escriben memos M; general y blob no".into());
+    }
+    match valor {
+        Valor::Vacio => Ok(Vec::new()),
+        Valor::Texto(t) if !campo.es_binario() => codepage
+            .codificar(t)
+            .ok_or_else(|| format!("el texto tiene caracteres que no existen en {codepage}")),
+        Valor::Texto(_) => Err("memo binario (NOCPTRANS): usar un valor binario".into()),
+        Valor::Binario(b) if campo.es_binario() => Ok(b.clone()),
+        otro => Err(tipo_incompatible(otro)),
+    }
+}
+
 /// Día juliano del 1 de enero del año 1 d. C. menos uno (como en la lectura).
 const DESFASE_JULIANO_CE: i64 = 1_721_425;
 
@@ -149,7 +170,7 @@ pub(crate) fn codificar(
             otro => return Err(tipo_incompatible(otro)),
         },
         Memo | General | Blob => {
-            return Err("los campos memo, general y blob aún no se escriben (fase 5b)".into())
+            return Err("los memos se escriben en el FPT, no en el registro".into())
         }
         Varchar | Varbinary => {
             return Err(
