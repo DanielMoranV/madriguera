@@ -9,6 +9,8 @@ pub mod config;
 pub mod error;
 pub mod estado;
 mod exportar;
+#[cfg(feature = "sql")]
+pub mod sql;
 mod vista;
 
 use std::sync::Arc;

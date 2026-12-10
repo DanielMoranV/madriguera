@@ -23,6 +23,7 @@ codepage = "cp1252"
 [servidor]
 escuchar = "0.0.0.0:8443"
 tls = { certificado = "servidor.crt", clave = "servidor.key" }
+# sql = "0.0.0.0:5432"            # protocolo PostgreSQL (usuario: nombre del cliente; contraseña: su token)
 cerrar_inactivas_segundos = 30    # cerrar archivos sin uso (FoxPro necesita exclusiva para PACK/REINDEX)
 # registro = "madriguera-servidor.log"   # sin esto, stderr (como servicio de Windows, este archivo)
 

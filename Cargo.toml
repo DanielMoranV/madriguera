@@ -13,3 +13,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
+
+[profile.release]
+# Sin símbolos de depuración: reduce mucho el servidor con DataFusion.
+strip = true

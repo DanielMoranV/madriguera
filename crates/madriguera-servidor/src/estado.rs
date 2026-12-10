@@ -120,7 +120,7 @@ impl Estado {
 
     /// Tabla abierta de la caché, o recién abierta si no estaba o si el
     /// archivo cambió (registros nuevos, estructura nueva).
-    fn tabla(&self, fuente: &str, nombre: &str) -> Result<Arc<Tabla>, ErrorApi> {
+    pub(crate) fn tabla(&self, fuente: &str, nombre: &str) -> Result<Arc<Tabla>, ErrorApi> {
         let clave = (fuente.to_string(), nombre.to_ascii_lowercase());
         let previa = {
             let mut tablas = self.tablas.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,6 +157,12 @@ impl Estado {
                 Err(e.into())
             }
         }
+    }
+
+    /// Semáforo de consultas concurrentes.
+    #[cfg(feature = "sql")]
+    pub(crate) fn semaforo(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.permisos)
     }
 
     /// Cierra las tablas sin uso desde hace más de `cerrar_inactivas_segundos`

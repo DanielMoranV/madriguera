@@ -49,6 +49,9 @@ pub struct SeccionServidor {
     #[serde(default = "valores_por_omision")]
     pub max_valores: usize,
     pub tls: Option<Tls>,
+    /// Dirección del protocolo PostgreSQL (p. ej. `0.0.0.0:5432`). Sin
+    /// ella no se escucha.
+    pub sql: Option<SocketAddr>,
     /// Archivo de registro. Sin él, stderr (como servicio de Windows,
     /// `madriguera-servidor.log` junto a la configuración).
     pub registro: Option<PathBuf>,
@@ -132,6 +135,7 @@ impl Default for SeccionServidor {
             max_registros: registros_por_omision(),
             max_valores: valores_por_omision(),
             tls: None,
+            sql: None,
             registro: None,
             sin_autenticacion: false,
             clientes: Vec::new(),
@@ -199,6 +203,16 @@ impl SeccionServidor {
                  `madriguera-servidor token --nombre <cliente>`"
                     .into(),
             );
+        }
+        if let Some(sql) = self.sql {
+            if sql.port() == self.escuchar.port() && sql.ip() == self.escuchar.ip() {
+                return Err("sql y escuchar no pueden usar la misma dirección y puerto".into());
+            }
+            if self.sin_autenticacion && !sql.ip().is_loopback() {
+                return Err(format!(
+                    "sin_autenticacion solo se permite escuchando en este equipo, no en sql = {sql}"
+                ));
+            }
         }
         if self.max_concurrentes == 0 || self.max_registros == 0 || self.max_valores == 0 {
             return Err(

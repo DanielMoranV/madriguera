@@ -142,6 +142,10 @@ fn comprobar(ruta: &Path, fuentes: &Configuracion, s: &SeccionServidor) {
             .map_or("no".to_string(), |t| t.certificado.display().to_string())
     );
     println!(
+        "sql            {}",
+        s.sql.map_or("no".to_string(), |d| d.to_string())
+    );
+    println!(
         "registro       {}",
         s.registro
             .as_ref()
@@ -177,6 +181,19 @@ fn avisos(s: &SeccionServidor) -> Vec<String> {
     let mut v = Vec::new();
     if !s.escuchar.ip().is_loopback() && s.tls.is_none() {
         v.push("escucha en la red sin TLS: los datos y los tokens viajan sin cifrar".to_string());
+    }
+    if s.sql.is_some_and(|d| !d.ip().is_loopback()) && s.tls.is_none() {
+        v.push(
+            "el protocolo PostgreSQL escucha en la red sin TLS: los tokens viajan sin cifrar"
+                .to_string(),
+        );
+    }
+    #[cfg(not(feature = "sql"))]
+    if s.sql.is_some() {
+        v.push(
+            "sql está configurado, pero este binario se compiló sin la característica sql"
+                .to_string(),
+        );
     }
     v
 }
@@ -280,8 +297,30 @@ fn servir(
         for a in avisos(&servidor) {
             bitacora::escribir(format_args!("aviso: {a}"));
         }
+        #[cfg(feature = "sql")]
+        let sql = servidor.sql;
         let estado = Estado::nuevo(fuentes, servidor);
         tokio::spawn(cerrar_inactivas_periodicamente(estado.clone()));
+        #[cfg(feature = "sql")]
+        let tarea_sql = match sql {
+            Some(direccion) => {
+                let e = estado.clone();
+                let t = tls.clone();
+                let h = handle.clone();
+                Some(tokio::spawn(async move {
+                    let tls = t
+                        .as_ref()
+                        .map(|t| (t.certificado.as_path(), t.clave.as_path()));
+                    if let Err(e) = madriguera_servidor::sql::servir(e, direccion, tls).await {
+                        bitacora::escribir(format_args!("error: {e}"));
+                        // Sin la mitad del servicio, mejor detenerse que
+                        // seguir a medias.
+                        h.shutdown();
+                    }
+                }))
+            }
+            None => None,
+        };
         let rutas = app(estado);
         if ctrl_c {
             let h = handle.clone();
@@ -314,6 +353,10 @@ fn servir(
                     .serve(rutas.into_make_service())
                     .await?;
             }
+        }
+        #[cfg(feature = "sql")]
+        if let Some(t) = tarea_sql {
+            t.abort();
         }
         bitacora::escribir("detenido");
         Ok(())

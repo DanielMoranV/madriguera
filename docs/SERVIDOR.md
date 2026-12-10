@@ -1,7 +1,8 @@
 # Servidor HTTP/JSON
 
 `madriguera-servidor` publica las tablas en la red local como una API JSON de
-**solo lectura**. Sirve a cualquier lenguaje con un cliente HTTP: PHP/Laravel,
+**solo lectura** y, opcionalmente, por el **protocolo de PostgreSQL** para
+consultas SQL (ver [SQL](#sql-protocolo-postgresql)). Sirve a cualquier lenguaje con un cliente HTTP: PHP/Laravel,
 .NET, JavaScript, Python sin la librería nativa...
 
 Lo ideal es instalarlo **en el servidor de archivos** (disco local, sin la
@@ -49,7 +50,8 @@ Los clientes ya no necesitan acceso a la carpeta.
 | Opción | Por omisión | |
 |---|---|---|
 | `escuchar` | `127.0.0.1:8080` | Dirección y puerto. `0.0.0.0` para toda la red. |
-| `tls` | — | Certificado y clave en PEM. Sin TLS, datos y tokens viajan en claro. |
+| `tls` | — | Certificado y clave en PEM. Sin TLS, datos y tokens viajan en claro. También se usa para SQL. |
+| `sql` | — | Dirección del protocolo PostgreSQL, p. ej. `0.0.0.0:5432`. Sin ella no se escucha. |
 | `cerrar_inactivas_segundos` | `30` | Cierra los archivos de una tabla tras ese tiempo sin uso. |
 | `max_concurrentes` | `16` | Consultas leyendo archivos a la vez; el resto espera. |
 | `max_registros` | `10000` | Máximo de registros por respuesta. |
@@ -322,6 +324,106 @@ r = requests.get(url + "/fuentes/sisclin/tablas/sc0011/exportar",
 tabla = pa.ipc.open_stream(r.raw).read_all()
 ```
 
+## SQL (protocolo PostgreSQL)
+
+Con `sql = "0.0.0.0:5432"` en `[servidor]`, cualquier cliente de PostgreSQL
+puede consultar las tablas con SQL: psql, DBeaver, Power BI, pandas o la
+conexión `pgsql` de Laravel. El motor es DataFusion.
+
+| Conexión | |
+|---|---|
+| Base de datos | `madriguera` |
+| Usuario | el `nombre` del cliente en la configuración |
+| Contraseña | su token |
+| SSL | obligatorio si el servidor tiene `tls` (`sslmode=require`) |
+
+Cada fuente es un esquema y cada tabla, una tabla:
+
+```sql
+SELECT p.num_doc, p.nombre, count(*) AS atenciones, sum(a.importe) AS total
+FROM sisclin.sc0011 a
+JOIN sisclin.pacientes p ON p.num_doc = a.num_doc
+WHERE a.fecha BETWEEN '2026-01-01' AND '2026-01-31'
+GROUP BY 1, 2
+ORDER BY total DESC
+LIMIT 20;
+```
+
+- **Nombres en minúsculas** (tablas y columnas), como los identificadores sin
+  comillas de PostgreSQL. La primera fuente, por orden alfabético, es el
+  esquema por omisión; conviene escribir siempre `fuente.tabla`.
+- Columna extra `_recno` (`RECNO()`). Los **registros borrados no aparecen**.
+- Tipos: C y M → `text`; N, F, Y → `numeric` exacto; I → `integer`; B →
+  `double precision`; D → `date`; T → `timestamp`; L → `boolean`. Los datos
+  que no se pueden interpretar llegan como `NULL`.
+- Los textos se comparan **distinguiendo mayúsculas**, sin los espacios de
+  relleno de la derecha: `nombre = 'ANA'`.
+- **Índices**: las condiciones `=`, `IN`, `<`, `<=`, `>`, `>=`, `BETWEEN` y
+  `LIKE 'abc%'` sobre un campo que tiene un tag con esa misma expresión se
+  resuelven con el CDX en lugar de leer la tabla. El resultado es el mismo
+  con o sin índice: DataFusion vuelve a aplicar la condición sobre lo leído.
+  Sobre una expresión (`trim(num_doc) = …`, `upper(nombre) = …`) se recorre
+  la tabla.
+- **Solo lectura**: se rechaza todo lo que no sea una consulta (`INSERT`,
+  `COPY`, `CREATE`…), con el código `25006`.
+- Mismos permisos que la API: cada cliente ve solo sus fuentes, y los campos
+  ocultos no existen para él. Cada tabla leída cuenta para
+  `max_concurrentes`.
+- Los `SET` habituales al conectar (`names`, `time zone`, `search_path`,
+  `application_name`…) se aceptan; `search_path` no cambia el esquema por
+  omisión.
+
+**psql:**
+
+```bash
+psql "host=servidor port=5432 dbname=madriguera user=laravel sslmode=require"
+```
+
+**Laravel**, en `config/database.php`:
+
+```php
+'madriguera' => [
+    'driver' => 'pgsql',
+    'host' => env('MADRIGUERA_HOST'),
+    'port' => env('MADRIGUERA_SQL_PORT', 5432),
+    'database' => 'madriguera',
+    'username' => env('MADRIGUERA_CLIENTE', 'laravel'),
+    'password' => env('MADRIGUERA_TOKEN'),
+    'charset' => 'utf8',
+    'prefix' => '',
+    'sslmode' => 'require',
+],
+```
+
+```php
+$filas = DB::connection('madriguera')
+    ->table('sisclin.sc0011')
+    ->whereIn('num_doc', $documentos)
+    ->where('fecha', '>=', '2026-01-01')
+    ->get();
+```
+
+No usar `Schema`, migraciones ni modelos que escriban: la conexión es de
+solo lectura.
+
+**pandas:**
+
+```python
+import pandas as pd, sqlalchemy as sa
+motor = sa.create_engine("postgresql+psycopg://laravel:TOKEN@servidor:5432/madriguera?sslmode=require")
+df = pd.read_sql("select * from sisclin.sc0011 where fecha >= '2026-01-01'", motor)
+```
+
+Probado con psql, PDO `pgsql` (las sentencias que envía Laravel al conectar y
+consultas preparadas), psycopg y pandas con SQLAlchemy. Las herramientas que
+leen el catálogo ven fuentes, tablas y columnas mediante una emulación parcial
+de `pg_catalog`; DBeaver y Power BI aún no se han probado, y algunas vistas de
+administración (`pg_stat_*`) no existen.
+
+El protocolo PostgreSQL hace el binario mucho más grande (unos 150 MB) y la
+compilación mucho más lenta. Para un servidor solo HTTP:
+`cargo build --release -p madriguera-servidor --no-default-features`.
+
 ## Instalación en Windows
 
 El binario `madriguera-servidor.exe` no necesita nada más. Como servicio
@@ -387,5 +489,4 @@ el servicio envía la señal de cierre y termina las peticiones en curso.
 
 ## Pendiente
 
-- Protocolo PostgreSQL (consultas SQL desde psql, DBeaver o la conexión
-  `pgsql` de Laravel).
+- Escritura (fases 5 y 6 del diseño).

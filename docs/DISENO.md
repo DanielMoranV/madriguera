@@ -81,7 +81,7 @@ archivos.
 | CLI `madriguera` | Diagnóstico, exportación, scripts | **fases 1–2** (`inspeccionar`, `volcar`, `fuentes`, `indices`, `buscar`, `validar-indice`) |
 | Librería Python (PyO3, wheels Windows/Linux) | ETL, FastAPI; resultados en Arrow | **fase 3** (`crates/madriguera-py`) |
 | API en C (cdylib + header) | .NET, Go, otros lenguajes | pendiente |
-| Servidor LAN: protocolo PostgreSQL | SQL de lectura desde psql, DBeaver, Power BI, psycopg | pendiente |
+| Servidor LAN: protocolo PostgreSQL | SQL de lectura desde psql, DBeaver, Power BI, psycopg | **fase 4** (`sql` en `[servidor]`) |
 | Servidor LAN: HTTP/JSON | Búsquedas puntuales, estado, salud; más adelante, escritura | **fase 4** (`madriguera-servidor`, ver [SERVIDOR.md](SERVIDOR.md)) |
 | Servidor LAN: Arrow Flight | Transferencias masivas | opcional |
 
@@ -128,10 +128,11 @@ permisos por fuente; TLS recomendado si viajan datos personales.
    - *Hecho:* HTTP/JSON de solo lectura (`madriguera-servidor`): tokens por
      cliente con permisos por fuente y campos ocultos por tabla, TLS,
      exportación en streaming (JSONL, CSV, Arrow IPC),
-     servicio nativo de Windows, registro en archivo, búsquedas simples y múltiples,
+     servicio nativo de Windows, registro en archivo, y protocolo PostgreSQL
+     con DataFusion (SQL de solo lectura; filtros resueltos con el CDX), búsquedas simples y múltiples,
      paginación, caché de tablas con cierre por inactividad y límite de
      consultas concurrentes. Ver [SERVIDOR.md](SERVIDOR.md).
-   - *Pendiente:* protocolo PostgreSQL.
+   - *Pendiente:* validar el protocolo PostgreSQL con DBeaver y Power BI.
 5. **Escritura en carpeta de pruebas, sin concurrencia.** Alta, cambio y baja
    lógica manteniendo CDX y FPT; validada abriendo las tablas en VFP.
 6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP,

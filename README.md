@@ -22,7 +22,8 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice` |
 | Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas |
 | Servidor | `madriguera-servidor`: API JSON de solo lectura con tokens, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
-| DBC, SQL | pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
+| SQL | protocolo PostgreSQL (DataFusion) en el servidor: psql, DBeaver, Laravel `pgsql`, pandas; filtros por índice |
+| DBC, escritura | pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
 
 Las decisiones de diseño salen de un sistema real en producción; están en
 [docs/LECCIONES.md](docs/LECCIONES.md).
