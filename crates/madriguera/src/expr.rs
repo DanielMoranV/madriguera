@@ -211,6 +211,32 @@ impl Expresion {
         self.campo_unico.map(|i| &cabecera.campos[i])
     }
 
+    /// Nombres de los campos que usa la expresión, sin repetir, en orden de
+    /// aparición.
+    pub fn campos_usados<'c>(&self, cabecera: &'c Cabecera) -> Vec<&'c str> {
+        fn visitar(n: &Nodo, v: &mut Vec<usize>) {
+            match n {
+                Nodo::Campo(i) => {
+                    if !v.contains(i) {
+                        v.push(*i);
+                    }
+                }
+                Nodo::Lit(_) => {}
+                Nodo::Llamada(_, args) => args.iter().for_each(|a| visitar(a, v)),
+                Nodo::Neg(x) | Nodo::No(x) => visitar(x, v),
+                Nodo::Bin(_, a, b) => {
+                    visitar(a, v);
+                    visitar(b, v);
+                }
+            }
+        }
+        let mut v = Vec::new();
+        visitar(&self.raiz, &mut v);
+        v.into_iter()
+            .filter_map(|i| cabecera.campos.get(i).map(|c| c.nombre.as_str()))
+            .collect()
+    }
+
     pub fn evaluar(&self, ctx: &Contexto<'_>) -> Result<V, String> {
         evaluar(&self.raiz, ctx, self.codepage)
     }
@@ -1449,5 +1475,15 @@ mod pruebas {
             clave::doble_ordenable(-12.5).to_vec()
         );
         assert!(e.campo_unico(&cab).is_some());
+        let e = Expresion::compilar(
+            "IIF(ACTIVO, UPPER(NOMBRE), STR(CUENTA)) + DTOS(FECHA) + NOMBRE",
+            &cab,
+            Codepage::Windows1252,
+        )
+        .unwrap();
+        assert_eq!(
+            e.campos_usados(&cab),
+            ["ACTIVO", "NOMBRE", "CUENTA", "FECHA"]
+        );
     }
 }

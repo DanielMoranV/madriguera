@@ -9,6 +9,10 @@
 //! nombre = "laravel"
 //! token_sha256 = "…"          # madriguera-servidor token --nombre laravel
 //! fuentes = ["sisclin", "sislab"]
+//!
+//! [[servidor.clientes.restricciones]]
+//! tabla = "sisclin.pacientes"   # fuente.tabla; `*` en cualquiera de las dos
+//! ocultar = ["DNI", "TELEFONO"] # o bien: permitir = ["CODIGO", "NOMBRE"]
 //! ```
 
 use std::collections::HashSet;
@@ -67,6 +71,37 @@ pub struct Cliente {
     pub token_sha256: String,
     /// Fuentes a las que tiene acceso; `"*"` para todas.
     pub fuentes: Vec<String>,
+    /// Campos que no ve. Se aplican todas las reglas que coincidan.
+    #[serde(default)]
+    pub restricciones: Vec<Restriccion>,
+}
+
+/// Campos ocultos de una tabla para un cliente.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restriccion {
+    /// `fuente.tabla`, sin extensión; `*` en cualquiera de las dos partes.
+    pub tabla: String,
+    /// Campos que no ve.
+    pub ocultar: Option<Vec<String>>,
+    /// Únicos campos que ve.
+    pub permitir: Option<Vec<String>>,
+}
+
+impl Restriccion {
+    fn partes(&self) -> Option<(&str, &str)> {
+        let (f, t) = self.tabla.split_once('.')?;
+        (!f.is_empty() && !t.is_empty() && !t.contains('.')).then_some((f, t))
+    }
+
+    /// ¿Se aplica a esta tabla? `tabla` es el nombre del archivo sin
+    /// extensión, en minúsculas.
+    pub fn aplica(&self, fuente: &str, tabla: &str) -> bool {
+        let Some((f, t)) = self.partes() else {
+            return false;
+        };
+        (f == "*" || f == fuente) && (t == "*" || t.eq_ignore_ascii_case(tabla))
+    }
 }
 
 fn escuchar_por_omision() -> SocketAddr {
@@ -188,6 +223,28 @@ impl SeccionServidor {
                     return Err(format!("cliente {}: la fuente {f} no existe", c.nombre));
                 }
             }
+            for r in &c.restricciones {
+                let error =
+                    |m: &str| format!("cliente {}, restricción {:?}: {m}", c.nombre, r.tabla);
+                let Some((f, t)) = r.partes() else {
+                    return Err(error(
+                        "tabla debe ser fuente.tabla (sin extensión), con * si se quiere",
+                    ));
+                };
+                if f != "*" && fuentes.fuente(f).is_err() {
+                    return Err(error(&format!("la fuente {f} no existe")));
+                }
+                if t.contains(['/', '\\', ':']) {
+                    return Err(error("el nombre de la tabla no lleva carpetas"));
+                }
+                match (&r.ocultar, &r.permitir) {
+                    (Some(l), None) | (None, Some(l)) if !l.is_empty() => {}
+                    (Some(_), Some(_)) => {
+                        return Err(error("usar ocultar o permitir, no los dos"));
+                    }
+                    _ => return Err(error("falta una lista no vacía en ocultar o permitir")),
+                }
+            }
         }
         Ok(())
     }
@@ -254,6 +311,37 @@ mod pruebas {
         let corto = "[servidor]\n[[servidor.clientes]]\nnombre = \"x\"\ntoken_sha256 = \"abc\"\nfuentes = [\"*\"]\n".to_string();
         assert!(cargar(&corto).unwrap_err().contains("64"));
         assert!(cargar("[servidor]\nsin_autenticacion = true\notra = 1\n").is_err());
+    }
+
+    #[test]
+    fn restricciones() {
+        let base = format!(
+            "[servidor]\n[[servidor.clientes]]\nnombre = \"x\"\ntoken_sha256 = \"{}\"\nfuentes = [\"a\"]\n",
+            "0".repeat(64)
+        );
+        let con = |r: &str| cargar(&format!("{base}[[servidor.clientes.restricciones]]\n{r}\n"));
+        let s = con("tabla = \"a.Pacientes\"\nocultar = [\"dni\"]").unwrap();
+        let r = &s.clientes[0].restricciones[0];
+        assert!(
+            r.aplica("a", "pacientes") && !r.aplica("a", "otra") && !r.aplica("b", "pacientes")
+        );
+        let s = con("tabla = \"*.*\"\npermitir = [\"codigo\"]").unwrap();
+        assert!(s.clientes[0].restricciones[0].aplica("cualquiera", "x"));
+
+        for (r, msg) in [
+            ("tabla = \"pacientes\"\nocultar = [\"dni\"]", "fuente.tabla"),
+            ("tabla = \"zz.t\"\nocultar = [\"dni\"]", "no existe"),
+            ("tabla = \"a.t\"", "falta"),
+            ("tabla = \"a.t\"\nocultar = []", "falta"),
+            (
+                "tabla = \"a.t\"\nocultar = [\"x\"]\npermitir = [\"y\"]",
+                "no los dos",
+            ),
+            ("tabla = \"a.t.dbf\"\nocultar = [\"x\"]", "fuente.tabla"),
+        ] {
+            let e = con(r).unwrap_err();
+            assert!(e.contains(msg), "{r}: {e}");
+        }
     }
 
     #[test]

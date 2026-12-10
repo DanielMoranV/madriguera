@@ -30,3 +30,9 @@ cerrar_inactivas_segundos = 30    # cerrar archivos sin uso (FoxPro necesita exc
 nombre = "laravel"
 token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 fuentes = ["ventas", "inventario"]
+
+# Opcional: campos que este cliente no ve ("fuente.tabla", con * si se quiere).
+# Se ocultan también los tags cuya expresión usa esos campos.
+[[servidor.clientes.restricciones]]
+tabla = "ventas.clientes"
+ocultar = ["DNI", "TELEFONO"]     # o bien: permitir = ["CODIGO", "NOMBRE"]

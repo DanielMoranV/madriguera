@@ -21,6 +21,7 @@ use tower::ServiceExt;
 
 const TOKEN: &str = "mdg_prueba_clinica";
 const TOKEN_LAB: &str = "mdg_prueba_lab";
+const TOKEN_AUD: &str = "mdg_prueba_auditor";
 
 /// 60 registros; documento repetido de 4 en 4; el 7 borrado.
 fn tabla(dir: &Path) {
@@ -63,6 +64,12 @@ struct Prueba {
 }
 
 fn preparar(extra: &str) -> Prueba {
+    preparar_con(extra, "")
+}
+
+/// `restricciones`: reglas `[[servidor.clientes.restricciones]]` del cliente
+/// «auditor» (fuente clinica).
+fn preparar_con(extra: &str, restricciones: &str) -> Prueba {
     let dir = tempfile::tempdir().unwrap();
     let clinica = dir.path().join("clinica");
     let lab = dir.path().join("lab");
@@ -88,9 +95,16 @@ fuentes = ["clinica"]
 nombre = "laboratorio"
 token_sha256 = "{}"
 fuentes = ["lab"]
+
+[[servidor.clientes]]
+nombre = "auditor"
+token_sha256 = "{}"
+fuentes = ["clinica"]
+{restricciones}
 "#,
         sha256_hex(TOKEN),
-        sha256_hex(TOKEN_LAB)
+        sha256_hex(TOKEN_LAB),
+        sha256_hex(TOKEN_AUD)
     );
     let fuentes = Configuracion::desde_toml(&toml, dir.path()).unwrap();
     let servidor = SeccionServidor::desde_toml(&toml, dir.path(), &fuentes).unwrap();
@@ -435,4 +449,130 @@ async fn sin_autenticacion_solo_en_local() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn campos_ocultos() {
+    // La regla usa otra capitalización que el archivo (DOCS.DBF).
+    let p = preparar_con(
+        "",
+        "[[servidor.clientes.restricciones]]\ntabla = \"clinica.Docs\"\nocultar = [\"nombre\"]",
+    );
+    let aud = |ruta: String| {
+        let p = &p;
+        async move { p.pedir("GET", &ruta, Some(TOKEN_AUD), None).await }
+    };
+    let claves = |r: &Value| -> Vec<String> { r.as_object().unwrap().keys().cloned().collect() };
+
+    // Información: sin el campo ni el tag UPPER(NOMBRE).
+    let (e, v) = aud(T.to_string()).await;
+    assert_eq!(e, StatusCode::OK, "{v}");
+    let campos: Vec<&str> = v["campos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["nombre"].as_str().unwrap())
+        .collect();
+    assert_eq!(campos, ["NUM_DOC", "IMPORTE"]);
+    let tags = |v: &Value, k: &str| -> Vec<String> {
+        v[k].as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                t["nombre"]
+                    .as_str()
+                    .or(t["tag"].as_str())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    assert_eq!(tags(&v, "indices"), ["IMPORTE", "NUM_DOC"]);
+    let (_, v) = aud(format!("{T}/indices")).await;
+    assert_eq!(tags(&v, "indices"), ["IMPORTE", "NUM_DOC"]);
+
+    // Registros: el campo no aparece, ni pidiéndolo.
+    for ruta in [
+        format!("{T}/registros?limite=2"),
+        format!("{T}/registros/3"),
+        format!("{T}/buscar?campo=NUM_DOC&valor=0000001001"),
+    ] {
+        let (e, v) = aud(ruta.clone()).await;
+        assert_eq!(e, StatusCode::OK, "{ruta}: {v}");
+        let r = v.get("registros").map_or(&v, |l| &l[0]);
+        assert_eq!(
+            claves(r),
+            ["_recno", "_deleted", "NUM_DOC", "IMPORTE"],
+            "{ruta}"
+        );
+    }
+    let (e, v) = aud(format!("{T}/registros?campos=NUM_DOC,NOMBRE")).await;
+    assert_eq!(e, StatusCode::BAD_REQUEST);
+    assert!(v["mensaje"]
+        .as_str()
+        .unwrap()
+        .contains("no existe el campo NOMBRE"));
+
+    // Buscar por el campo o por su tag: como si no existieran.
+    let (e, v) = aud(format!("{T}/buscar?campo=nombre&valor=ANA")).await;
+    let (e2, v2) = aud(format!("{T}/buscar?campo=NOEXISTE&valor=ANA")).await;
+    assert_eq!((e, &v["error"]), (e2, &v2["error"]));
+    assert_eq!(e, StatusCode::BAD_REQUEST);
+    let (e, v) = aud(format!("{T}/buscar?tag=NOMBRE&prefijo=AN")).await;
+    assert_eq!(e, StatusCode::BAD_REQUEST);
+    assert!(v["mensaje"].as_str().unwrap().contains("no existe el tag"));
+    let (e, _) = p
+        .pedir(
+            "POST",
+            &format!("{T}/buscar"),
+            Some(TOKEN_AUD),
+            Some(json!({"tag": "NOMBRE", "valores": ["ANA"]})),
+        )
+        .await;
+    assert_eq!(e, StatusCode::BAD_REQUEST);
+    let (e, v) = p
+        .pedir(
+            "POST",
+            &format!("{T}/buscar"),
+            Some(TOKEN_AUD),
+            Some(json!({"campo": "NUM_DOC", "valores": ["0000001001"]})),
+        )
+        .await;
+    assert_eq!(e, StatusCode::OK, "{v}");
+    assert_eq!(
+        claves(&v["resultados"][0]["registros"][0]),
+        ["_recno", "_deleted", "NUM_DOC", "IMPORTE"]
+    );
+
+    // Validar: el tag oculto no se valida ni se nombra.
+    let (_, v) = aud(format!("{T}/validar")).await;
+    assert_eq!(tags(&v, "informes"), ["IMPORTE", "NUM_DOC"]);
+    let (e, _) = aud(format!("{T}/validar?tag=nombre")).await;
+    assert_eq!(e, StatusCode::NOT_FOUND);
+
+    // Los demás clientes lo ven todo.
+    let (_, v) = p.get(&format!("{T}/registros/3")).await;
+    assert_eq!(v["NOMBRE"], "beatriz");
+}
+
+#[tokio::test]
+async fn solo_campos_permitidos() {
+    let p = preparar_con(
+        "",
+        "[[servidor.clientes.restricciones]]\ntabla = \"*.*\"\npermitir = [\"NUM_DOC\", \"NOMBRE\"]\n\
+         [[servidor.clientes.restricciones]]\ntabla = \"clinica.docs\"\nocultar = [\"NOMBRE\"]",
+    );
+    // Se aplican las dos reglas: solo queda NUM_DOC.
+    let (e, v) = p
+        .pedir("GET", &format!("{T}/registros/1"), Some(TOKEN_AUD), None)
+        .await;
+    assert_eq!(e, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"_recno": 1, "_deleted": false, "NUM_DOC": "0000001000"})
+    );
+    let (_, v) = p
+        .pedir("GET", &format!("{T}/indices"), Some(TOKEN_AUD), None)
+        .await;
+    assert_eq!(v["indices"].as_array().unwrap().len(), 1);
 }

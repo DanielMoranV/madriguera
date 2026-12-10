@@ -575,7 +575,7 @@ fn longitud_natural(expresion: &Expresion, tabla: &Tabla) -> usize {
 impl Tabla {
     /// Índice reutilizable entre búsquedas. Si la tabla no tiene CDX no se
     /// guarda nada, para notar uno que aparezca después.
-    fn indice_compartido(&self) -> Resultado<Option<Arc<Indice>>> {
+    pub fn indice_compartido(&self) -> Resultado<Option<Arc<Indice>>> {
         let mut guarda = self.indice.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = guarda.as_ref() {
             return Ok(Some(Arc::clone(i)));

@@ -121,6 +121,14 @@ fn comprobar(ruta: &Path, fuentes: &Configuracion, s: &SeccionServidor) {
     }
     for c in &s.clientes {
         println!("cliente        {} -> {}", c.nombre, c.fuentes.join(", "));
+        for r in &c.restricciones {
+            let (modo, lista) = match (&r.ocultar, &r.permitir) {
+                (Some(l), _) => ("oculta", l),
+                (None, Some(l)) => ("solo ve", l),
+                (None, None) => continue,
+            };
+            println!("  {}: {modo} {}", r.tabla, lista.join(", "));
+        }
     }
     for a in avisos(s) {
         println!("aviso          {a}");

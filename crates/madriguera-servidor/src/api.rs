@@ -19,6 +19,7 @@ use serde_json::{json, Map, Value};
 use crate::config::Cliente;
 use crate::error::ErrorApi;
 use crate::estado::Estado;
+use crate::vista::Vista;
 
 type Res<T> = Result<T, ErrorApi>;
 
@@ -69,6 +70,7 @@ async fn autenticar(State(estado): State<Arc<Estado>>, mut req: Request, next: N
             nombre: "local".into(),
             token_sha256: String::new(),
             fuentes: vec!["*".into()],
+            restricciones: Vec::new(),
         }
     } else {
         let token = req
@@ -160,9 +162,11 @@ fn booleano<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
 }
 
 /// Campos elegidos (`?campos=A,B`), como índices de `Esquema::campos()`.
-fn seleccion(t: &Tabla, campos: Option<&str>) -> Res<Option<Vec<usize>>> {
+/// Sin `campos`, todos los visibles (`None` si no hay ninguno oculto). Un
+/// campo oculto se trata como inexistente.
+fn seleccion(t: &Tabla, v: &Vista, campos: Option<&str>) -> Res<Option<Vec<usize>>> {
     let Some(campos) = campos.filter(|c| !c.trim().is_empty()) else {
-        return Ok(None);
+        return Ok(v.restringida().then(|| v.visibles()));
     };
     let todos = t.esquema().campos();
     campos
@@ -172,6 +176,7 @@ fn seleccion(t: &Tabla, campos: Option<&str>) -> Res<Option<Vec<usize>>> {
             todos
                 .iter()
                 .position(|c| c.nombre.eq_ignore_ascii_case(n))
+                .filter(|&i| v.campo_visible(i))
                 .ok_or_else(|| ErrorApi::peticion(format!("no existe el campo {n}")))
         })
         .collect::<Res<Vec<_>>>()
@@ -219,6 +224,19 @@ fn tag_json(tag: &TagIndice) -> Value {
         "descendente": tag.tag.descendente,
         "utilizable": tag.utilizable().is_ok(),
         "motivo": tag.utilizable().err(),
+    })
+}
+
+/// Tags del índice que no revelan campos ocultos.
+fn tags_visibles(t: &Tabla, v: &Vista) -> Res<Vec<Value>> {
+    Ok(match t.indice_compartido()? {
+        Some(i) => i
+            .tags()
+            .iter()
+            .filter(|tag| v.tag_visible(t, tag))
+            .map(tag_json)
+            .collect(),
+        None => Vec::new(),
     })
 }
 
@@ -300,11 +318,9 @@ async fn info_tabla(
     let f = fuente.clone();
     estado
         .con_tabla(&fuente, &tabla, move |t| {
+            let v = Vista::nueva(&cliente, &f, t);
             let d = t.diagnostico();
-            let indices: Vec<Value> = match t.indice()? {
-                Some(i) => i.tags().iter().map(tag_json).collect(),
-                None => Vec::new(),
-            };
+            let indices = tags_visibles(t, &v)?;
             let nombre = t
                 .ruta()
                 .file_stem()
@@ -314,7 +330,8 @@ async fn info_tabla(
                 "tabla": nombre,
                 "registros": t.len(),
                 "codepage": t.codepage().to_string(),
-                "campos": t.esquema().campos().iter().map(|c| json!({
+                "campos": t.esquema().campos().iter().enumerate()
+                    .filter(|(i, _)| v.campo_visible(*i)).map(|(_, c)| json!({
                     "nombre": c.nombre,
                     "tipo": c.tipo.letra().to_string(),
                     "longitud": c.longitud,
@@ -358,9 +375,11 @@ async fn registros(
             "limite debe estar entre 1 y {maximo}"
         )));
     }
+    let f = fuente.clone();
     estado
         .con_tabla(&fuente, &tabla, move |t| {
-            let sel = seleccion(t, p.campos.as_deref())?;
+            let v = Vista::nueva(&cliente, &f, t);
+            let sel = seleccion(t, &v, p.campos.as_deref())?;
             let mut recorrido = t.recorrer().desde(p.desde.unwrap_or(1).max(1));
             if p.sin_borrados {
                 recorrido = recorrido.sin_borrados();
@@ -396,9 +415,11 @@ async fn registro(
     Query(p): Query<ParamsRegistro>,
 ) -> Res<Json<Value>> {
     permitir(&estado, &cliente, &fuente)?;
+    let f = fuente.clone();
     estado
         .con_tabla(&fuente, &tabla, move |t| {
-            let sel = seleccion(t, p.campos.as_deref())?;
+            let v = Vista::nueva(&cliente, &f, t);
+            let sel = seleccion(t, &v, p.campos.as_deref())?;
             let r = t.registro(numero)?;
             Ok(Json(registro_json(t, &r, sel.as_deref())))
         })
@@ -436,10 +457,13 @@ async fn buscar(
         )));
     }
     let modo = modo(p.modo.as_deref())?;
+    let f = fuente.clone();
     estado
         .con_tabla(&fuente, &tabla, move |t| {
+            let v = Vista::nueva(&cliente, &f, t);
             let sobre = sobre(p.campo.as_deref(), p.tag.as_deref())?;
-            let sel = seleccion(t, p.campos.as_deref())?;
+            v.comprobar(t, sobre)?;
+            let sel = seleccion(t, &v, p.campos.as_deref())?;
             let rango = p.desde.is_some() || p.hasta.is_some();
             let criterio = match (p.valor, rango, p.prefijo) {
                 (None, false, Some(pre)) => Criterio::Prefijo(pre),
@@ -533,11 +557,14 @@ async fn buscar_varios(
     }
     let maximo = estado.servidor.max_registros;
     let modo = modo(c.modo.as_deref())?;
+    let f = fuente.clone();
     estado
         .con_tabla(&fuente, &tabla, move |t| {
+            let v = Vista::nueva(&cliente, &f, t);
             let sobre = sobre(c.campo.as_deref(), c.tag.as_deref())?;
-            let campos = c.campos.map(|v| v.join(","));
-            let sel = seleccion(t, campos.as_deref())?;
+            v.comprobar(t, sobre)?;
+            let campos = c.campos.map(|l| l.join(","));
+            let sel = seleccion(t, &v, campos.as_deref())?;
             let tipo = t.tipo_busqueda(sobre)?;
             let mut resultados = Vec::with_capacity(c.valores.len());
             let mut devueltos = 0usize;
@@ -581,13 +608,11 @@ async fn indices(
     Path((fuente, tabla)): Path<(String, String)>,
 ) -> Res<Json<Value>> {
     permitir(&estado, &cliente, &fuente)?;
+    let f = fuente.clone();
     estado
-        .con_tabla(&fuente, &tabla, |t| {
-            let tags: Vec<Value> = match t.indice()? {
-                Some(i) => i.tags().iter().map(tag_json).collect(),
-                None => Vec::new(),
-            };
-            Ok(Json(json!({ "indices": tags })))
+        .con_tabla(&fuente, &tabla, move |t| {
+            let v = Vista::nueva(&cliente, &f, t);
+            Ok(Json(json!({ "indices": tags_visibles(t, &v)? })))
         })
         .await
 }
@@ -607,9 +632,11 @@ async fn validar(
     Query(p): Query<ParamsValidar>,
 ) -> Res<Json<Value>> {
     permitir(&estado, &cliente, &fuente)?;
+    let f = fuente.clone();
     estado
         .con_tabla(&fuente, &tabla, move |t| {
-            let indice = t.indice()?.ok_or_else(|| {
+            let v = Vista::nueva(&cliente, &f, t);
+            let indice = t.indice_compartido()?.ok_or_else(|| {
                 ErrorApi::nuevo(
                     StatusCode::NOT_FOUND,
                     "sin_indice",
@@ -617,14 +644,21 @@ async fn validar(
                 )
             })?;
             let tags: Vec<&TagIndice> = match &p.tag {
-                Some(n) => vec![indice.tag(n).ok_or_else(|| {
-                    ErrorApi::nuevo(
-                        StatusCode::NOT_FOUND,
-                        "tag_inexistente",
-                        format!("no existe el tag {n}"),
-                    )
-                })?],
-                None => indice.tags().iter().collect(),
+                Some(n) => vec![indice
+                    .tag(n)
+                    .filter(|tag| v.tag_visible(t, tag))
+                    .ok_or_else(|| {
+                        ErrorApi::nuevo(
+                            StatusCode::NOT_FOUND,
+                            "tag_inexistente",
+                            format!("no existe el tag {n}"),
+                        )
+                    })?],
+                None => indice
+                    .tags()
+                    .iter()
+                    .filter(|tag| v.tag_visible(t, tag))
+                    .collect(),
             };
             let mut informes = Vec::new();
             for tag in tags {

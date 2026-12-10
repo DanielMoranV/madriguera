@@ -73,6 +73,37 @@ Los clientes ya no necesitan acceso a la carpeta.
   mensajes de error, pensados para el desarrollador del cliente).
 - Restringir el puerto en el cortafuegos a los equipos que lo usan.
 
+### Campos ocultos por cliente
+
+Un cliente puede tener reglas que le ocultan campos de ciertas tablas:
+
+```toml
+[[servidor.clientes]]
+nombre = "estadisticas"
+token_sha256 = "…"
+fuentes = ["sisclin"]
+
+[[servidor.clientes.restricciones]]
+tabla = "sisclin.pacientes"      # fuente.tabla, sin extensión
+ocultar = ["DNI", "TELEFONO", "DIRECCION"]
+
+[[servidor.clientes.restricciones]]
+tabla = "sislab.*"               # todas las tablas de la fuente; "*.*" para todas
+permitir = ["CODIGO", "FECHA", "RESULTADO"]   # solo estos campos
+```
+
+- Cada regla lleva `ocultar` o `permitir`, no los dos. Si varias reglas
+  coinciden con una tabla se aplican todas: un campo se ve solo si ninguna lo
+  oculta.
+- La regla se compara con el nombre real del archivo, sin distinguir
+  mayúsculas, así que pedir la tabla con otra capitalización no la esquiva.
+- Un campo oculto no aparece en ninguna respuesta: registros, búsquedas,
+  información de la tabla. Pedirlo en `campos` o buscar por él da el mismo
+  error que un campo inexistente.
+- También se ocultan los **tags cuya expresión o filtro usa un campo oculto**
+  (por ejemplo `DNI` o `UPPER(APELLIDOS)+DNI`): sus claves contienen el dato.
+  No se listan, no se pueden usar con `tag=` y `validar` no los compara.
+
 ## Convivencia con FoxPro
 
 - Cada consulta comprueba si la tabla cambió (un `stat`) y, si cambió, la
@@ -254,6 +285,5 @@ Pendiente: servicio nativo de Windows y registro en el Visor de eventos.
 
 - Protocolo PostgreSQL (consultas SQL desde psql, DBeaver o la conexión
   `pgsql` de Laravel).
-- Permisos por campo (ocultar columnas sensibles a ciertos clientes).
 - Exportaciones grandes en streaming (JSONL, Arrow IPC).
 - Servicio nativo de Windows.
