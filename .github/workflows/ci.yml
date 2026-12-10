@@ -55,7 +55,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/fixtures"
           MADRIGUERA_VOLCADO="$RUNNER_TEMP/fixtures" cargo test -p madriguera --test cdx volcado -- --ignored
       - name: Rueda
-        run: maturin build --release -m crates/madriguera-py/Cargo.toml -o dist
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # manylinux2014 (glibc 2.17): se instala en casi cualquier Linux.
+            python -m pip install ziglang
+            maturin build --release --zig --compatibility manylinux2014 \
+              -m crates/madriguera-py/Cargo.toml -o dist
+          else
+            maturin build --release -m crates/madriguera-py/Cargo.toml -o dist
+          fi
       - run: python -m pip install --no-index --find-links dist madriguera
       - name: Pruebas de Python
         working-directory: crates/madriguera-py

@@ -2,7 +2,7 @@ from collections.abc import Iterator
 from datetime import date, datetime
 from decimal import Decimal
 from os import PathLike
-from typing import Any, Literal, Optional, TypedDict, Union
+from typing import Any, Iterable, Literal, Optional, TypedDict, Union
 
 __version__: str
 
@@ -116,6 +116,7 @@ class Tabla:
         campo: str,
         valor: Optional[Buscable] = None,
         *,
+        valores: Optional[Iterable[Buscable]] = None,
         desde: Optional[Buscable] = None,
         hasta: Optional[Buscable] = None,
         prefijo: bool = False,

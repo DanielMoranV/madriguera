@@ -487,3 +487,55 @@ fn indice_y_recorrido_coinciden() {
         }
     }
 }
+
+#[test]
+fn varias_claves_a_la_vez() {
+    let (_d, t) = preparar();
+    let lista = Criterio::EnLista(vec![
+        texto("0000001010"),
+        texto("0000001001"),
+        texto("0000001001"),
+        texto("no existe"),
+        texto("demasiado larga para la clave"),
+    ]);
+    let por_indice = t
+        .buscar(Sobre::Campo("NUM_DOC"), &lista, ModoBusqueda::Auto)
+        .unwrap();
+    assert_eq!(
+        por_indice.via,
+        Via::Indice {
+            tag: "NUM_DOC".into()
+        }
+    );
+    // Orden del índice; el 7 (borrado) se devuelve marcado.
+    assert_eq!(numeros(&por_indice), vec![5, 6, 7, 8, 41, 42, 43, 44]);
+    let recorrido = t
+        .buscar(Sobre::Campo("NUM_DOC"), &lista, ModoBusqueda::Recorrido)
+        .unwrap();
+    assert_eq!(numeros(&recorrido), numeros(&por_indice));
+    assert!(matches!(recorrido.via, Via::Recorrido { .. }));
+    t.buscar(Sobre::Campo("NUM_DOC"), &lista, ModoBusqueda::Verificar)
+        .unwrap();
+
+    // Numérica, sobre otra clave.
+    let importes = Criterio::EnLista(vec![
+        Valor::Numero(Decimal::from_str("-30").unwrap()),
+        Valor::Numero(Decimal::from_str("0").unwrap()),
+    ]);
+    let b = t
+        .buscar(Sobre::Campo("IMPORTE"), &importes, ModoBusqueda::Verificar)
+        .unwrap();
+    assert_eq!(numeros(&b), vec![1, 21]);
+
+    // Lista vacía o sin valores posibles: nada, sin error.
+    for vacia in [vec![], vec![texto("demasiado larga para la clave")]] {
+        let b = t
+            .buscar(
+                Sobre::Campo("NUM_DOC"),
+                &Criterio::EnLista(vacia),
+                ModoBusqueda::Auto,
+            )
+            .unwrap();
+        assert!(b.registros.is_empty());
+    }
+}

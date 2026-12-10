@@ -395,7 +395,9 @@ impl TablaSql {
                 .map(|v| valor(tipo, v))
                 .collect::<Option<Vec<_>>>()
             {
-                Some(vs) => vs.into_iter().map(Criterio::Igual).collect(),
+                Some(mut vs) if vs.len() == 1 => vec![Criterio::Igual(vs.remove(0))],
+                // Un IN o varios OR: una sola búsqueda con todas las claves.
+                Some(vs) => vec![Criterio::EnLista(vs)],
                 None => return Plan::Todo,
             }
         } else if rango(conds) {

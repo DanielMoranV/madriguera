@@ -17,7 +17,7 @@ use madriguera::{
     Codepage, Configuracion, Criterio, Error, ModoBusqueda, OpcionesApertura, Sobre, Tabla, Via,
 };
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyFileNotFoundError, PyIndexError, PyValueError};
+use pyo3::exceptions::{PyException, PyFileNotFoundError, PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
@@ -566,13 +566,17 @@ impl PyTabla {
     ///   rango, extremos incluidos; uno puede faltar.
     /// - `buscar("NOMBRE", "GARC", tag=True, prefijo=True)`: prefijo sobre la
     ///   expresión del tag NOMBRE (por ejemplo `UPPER(NOMBRE)`).
+    /// - `buscar("NUM_DOC", valores=["0000012345", "0000012346"])`: cualquiera
+    ///   de los valores. Con índice consulta cada clave; sin índice recorre la
+    ///   tabla una sola vez para todas.
     ///
     /// Los textos se comparan como en el índice: distinguen mayúsculas y se
     /// rellenan con espacios. Cada registro encontrado por índice se
     /// comprueba contra los datos. `modo`: `"auto"` (índice si se puede; si
     /// no, recorrido completo), `"indice"`, `"verificar"` o `"recorrido"`.
     #[pyo3(signature = (
-        campo, valor=None, *, desde=None, hasta=None, prefijo=false, tag=false, modo="auto"
+        campo, valor=None, *, valores=None, desde=None, hasta=None, prefijo=false, tag=false,
+        modo="auto"
     ))]
     #[allow(clippy::too_many_arguments)]
     fn buscar(
@@ -580,6 +584,7 @@ impl PyTabla {
         py: Python<'_>,
         campo: String,
         valor: Option<&Bound<'_, PyAny>>,
+        valores: Option<&Bound<'_, PyAny>>,
         desde: Option<&Bound<'_, PyAny>>,
         hasta: Option<&Bound<'_, PyAny>>,
         prefijo: bool,
@@ -589,29 +594,49 @@ impl PyTabla {
         let t = self.t()?;
         let modo = modo_busqueda(modo)?;
         let rango = desde.is_some() || hasta.is_some();
-        let criterio = match (valor, rango, prefijo) {
-            (Some(v), false, true) => Criterio::Prefijo(v.extract::<String>().map_err(|_| {
-                PyValueError::new_err("con prefijo=True el valor debe ser un texto")
-            })?),
-            (None, _, true) => {
+        let criterio = if let Some(lista) = valores {
+            if valor.is_some() || rango || prefijo {
                 return Err(PyValueError::new_err(
-                    "con prefijo=True hay que indicar el valor",
-                ))
+                    "valores no se combina con valor, desde/hasta ni prefijo",
+                ));
             }
-            (Some(v), false, false) => Criterio::Igual(valor_desde_py(v)?),
-            (None, true, false) => Criterio::Rango {
-                desde: desde.map(valor_desde_py).transpose()?,
-                hasta: hasta.map(valor_desde_py).transpose()?,
-            },
-            (Some(_), true, _) => {
-                return Err(PyValueError::new_err(
-                    "indicar un valor o un rango (desde/hasta), no ambos",
-                ))
+            if lista.is_instance_of::<pyo3::types::PyString>() {
+                return Err(PyTypeError::new_err(
+                    "valores debe ser una lista o un conjunto, no un texto",
+                ));
             }
-            (None, false, false) => {
-                return Err(PyValueError::new_err(
-                    "falta el valor buscado o el rango (desde/hasta)",
-                ))
+            let mut v = Vec::new();
+            for o in lista.try_iter()? {
+                v.push(valor_desde_py(&o?)?);
+            }
+            Criterio::EnLista(v)
+        } else {
+            match (valor, rango, prefijo) {
+                (Some(v), false, true) => {
+                    Criterio::Prefijo(v.extract::<String>().map_err(|_| {
+                        PyValueError::new_err("con prefijo=True el valor debe ser un texto")
+                    })?)
+                }
+                (None, _, true) => {
+                    return Err(PyValueError::new_err(
+                        "con prefijo=True hay que indicar el valor",
+                    ))
+                }
+                (Some(v), false, false) => Criterio::Igual(valor_desde_py(v)?),
+                (None, true, false) => Criterio::Rango {
+                    desde: desde.map(valor_desde_py).transpose()?,
+                    hasta: hasta.map(valor_desde_py).transpose()?,
+                },
+                (Some(_), true, _) => {
+                    return Err(PyValueError::new_err(
+                        "indicar un valor o un rango (desde/hasta), no ambos",
+                    ))
+                }
+                (None, false, false) => {
+                    return Err(PyValueError::new_err(
+                        "falta el valor buscado, la lista de valores o el rango (desde/hasta)",
+                    ))
+                }
             }
         };
         let busqueda = {

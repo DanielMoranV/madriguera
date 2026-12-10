@@ -29,6 +29,21 @@ def test_igualdad(docs):
     assert [r["_deleted"] for r in v.registros] == [False, False, True, False]
 
 
+def test_varios_valores(docs):
+    t = mg.abrir(docs)
+    b = t.buscar("NUM_DOC", valores={"0000001010", "0000001001", "no existe"})
+    assert b.numeros == [5, 6, 7, 8, 41, 42, 43, 44]
+    assert (b.via, b.tag) == ("indice", "NUM_DOC")
+    r = t.buscar("NUM_DOC", valores=["0000001010", "0000001001"], modo="recorrido")
+    assert r.numeros == b.numeros and r.via == "recorrido"
+    assert t.buscar("IMPORTE", valores=[-30, Decimal("0")], modo="verificar").numeros == [1, 21]
+    assert t.buscar("NUM_DOC", valores=[]).numeros == []
+    with pytest.raises(ValueError):
+        t.buscar("NUM_DOC", "0000001001", valores=["0000001010"])
+    with pytest.raises(TypeError):
+        t.buscar("NUM_DOC", valores="0000001001")
+
+
 def test_rangos_y_tipos(docs):
     t = mg.abrir(docs)
     assert t.buscar("IMPORTE", desde=-3, hasta=3).numeros == [19, 20, 21, 22, 23]

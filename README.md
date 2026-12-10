@@ -173,6 +173,10 @@ with madriguera.abrir("/datos/clientes.dbf") as t:
     t.buscar("FECHA", desde=date(2026, 1, 1), hasta=date(2026, 1, 31))
     t.buscar("NOMBRE", "GARC", tag=True, prefijo=True)
 
+    # Varias claves a la vez: con índice consulta cada una; sin índice
+    # recorre la tabla una sola vez.
+    t.buscar("ID_HC", valores=[1201, 1202, 1350])
+
     # Tabla completa en Arrow: pyarrow, Polars o DuckDB, sin copias.
     tabla = t.arrow(sin_borrados=True).pyarrow()
     df = t.arrow(columnas=["NUM_DOC", "FECHA"]).pandas()

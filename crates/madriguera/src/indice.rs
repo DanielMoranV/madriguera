@@ -145,14 +145,27 @@ impl Indice {
             return Ok(Vec::new());
         };
         let mut entradas: Vec<(Vec<u8>, u32)> = Vec::new();
-        let (desde, hasta) = limites.como_bounds();
-        self.cdx
-            .recorrer_rango(&tag.tag, desde, hasta, &mut |k, r| {
-                if limites.contiene(k) {
-                    entradas.push((k.to_vec(), r));
+        let mut visitar = |k: &[u8], r: u32| {
+            if limites.contiene(k) {
+                entradas.push((k.to_vec(), r));
+            }
+            Ok(Control::Seguir)
+        };
+        match &limites.claves {
+            // Una lista se resuelve clave por clave: recorrer el rango entre
+            // la menor y la mayor podría leer casi todo el índice.
+            Some(claves) => {
+                for k in claves {
+                    let b = Bound::Included(k.as_slice());
+                    self.cdx.recorrer_rango(&tag.tag, b, b, &mut visitar)?;
                 }
-                Ok(Control::Seguir)
-            })?;
+            }
+            None => {
+                let (desde, hasta) = limites.como_bounds();
+                self.cdx
+                    .recorrer_rango(&tag.tag, desde, hasta, &mut visitar)?;
+            }
+        }
         self.verificar(tabla, &objetivo, &entradas)?;
         Ok(entradas.into_iter().map(|(_, r)| r).collect())
     }
@@ -397,6 +410,9 @@ pub enum Criterio {
     },
     /// Claves de texto que empiezan por el valor.
     Prefijo(String),
+    /// Clave igual a cualquiera de los valores. Con índice se consulta cada
+    /// clave; sin índice basta un solo recorrido para todas.
+    EnLista(Vec<Valor>),
 }
 
 /// Sobre qué expresión se busca.
@@ -447,12 +463,17 @@ struct Limites {
     desde: Option<Vec<u8>>,
     hasta: Option<Vec<u8>>,
     prefijo: Option<Vec<u8>>,
+    /// Claves exactas, ordenadas y sin repetir (criterio `EnLista`).
+    claves: Option<Vec<Vec<u8>>>,
 }
 
 impl Limites {
     fn contiene(&self, k: &[u8]) -> bool {
         if let Some(p) = &self.prefijo {
             return k.starts_with(p);
+        }
+        if let Some(c) = &self.claves {
+            return c.binary_search_by(|x| x.as_slice().cmp(k)).is_ok();
         }
         self.desde.as_ref().is_none_or(|d| k >= d.as_slice())
             && self.hasta.as_ref().is_none_or(|h| k <= h.as_slice())
@@ -481,7 +502,28 @@ impl Objetivo<'_> {
                 desde: Some(k.clone()),
                 hasta: Some(k),
                 prefijo: None,
+                claves: None,
             }),
+            Criterio::EnLista(valores) => {
+                let mut claves = Vec::with_capacity(valores.len());
+                for v in valores {
+                    // Un valor que no cabe en la clave no coincide con nada.
+                    if let Some(k) = codificar(v)? {
+                        claves.push(k);
+                    }
+                }
+                claves.sort();
+                claves.dedup();
+                match (claves.first(), claves.last()) {
+                    (Some(d), Some(h)) => Some(Limites {
+                        desde: Some(d.clone()),
+                        hasta: Some(h.clone()),
+                        prefijo: None,
+                        claves: Some(claves),
+                    }),
+                    _ => None,
+                }
+            }
             Criterio::Rango { desde, hasta } => {
                 let d = match desde {
                     Some(v) => match codificar(v)? {
@@ -501,6 +543,7 @@ impl Objetivo<'_> {
                     desde: d,
                     hasta: h,
                     prefijo: None,
+                    claves: None,
                 })
             }
             Criterio::Prefijo(t) => {
@@ -521,6 +564,7 @@ impl Objetivo<'_> {
                     desde: Some(b.clone()),
                     hasta: Some(hasta),
                     prefijo: Some(b),
+                    claves: None,
                 })
             }
         })
