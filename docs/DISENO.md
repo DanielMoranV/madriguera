@@ -28,13 +28,15 @@ codepage   decodificación de textos según la marca de la cabecera
 dbf        cabecera, campos, valores, registros, recorridos
 memo       FPT y DBT
 fuentes    varias carpetas o DBC con nombre, validación pruebas/producción
----------- pendientes ----------
 expr       parser y evaluador de expresiones VFP (claves de índice, filtros)
-colacion   MACHINE, GENERAL y otras
-cdx        búsqueda exacta, por prefijo y por rango; después, mantenimiento
-dbc        tablas, nombres largos y relaciones del contenedor
+cdx        búsqueda exacta, por prefijo y por rango
+dbc        lectura mínima: objetos y propiedades (triggers, reglas)
+escritura  cambios de campos no indexados, baja y recuperación (fase 5a)
+---------- pendientes ----------
+colacion   GENERAL y otras
+cdx        mantenimiento (altas, cambios de clave)
+dbc        nombres largos y relaciones del contenedor
 bloqueo    protocolo de bloqueo compatible con VFP (LockFileEx / fcntl)
-consulta   proveedor de tablas para DataFusion y DuckDB, con filtros resueltos por CDX
 ```
 
 ### E/S
@@ -133,8 +135,18 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      paginación, caché de tablas con cierre por inactividad y límite de
      consultas concurrentes. Ver [SERVIDOR.md](SERVIDOR.md).
    - *Pendiente:* validar el protocolo PostgreSQL con DBeaver y Power BI.
-5. **Escritura en carpeta de pruebas, sin concurrencia.** Alta, cambio y baja
-   lógica manteniendo CDX y FPT; validada abriendo las tablas en VFP.
+5. **Escritura en carpeta de pruebas, sin concurrencia.** Por etapas, de menor a
+   mayor riesgo; cada una validada contra VFP 9 real.
+   - *5a, hecha, pendiente de la prueba diferencial con VFP:* cambio de campos
+     que no usa ningún índice y baja/recuperación lógica, desde la librería
+     (`Fuente::abrir_escritura`, `Escritor`) y la CLI (`escribible`,
+     `cambiar`, `borrar`, `recuperar`; simulación por omisión y auditoría en
+     JSONL). Se rechaza antes de escribir: campos de índice o de filtro `FOR`,
+     bajas si un filtro usa `DELETED()`, tags que el motor no entiende, tablas
+     cuyo DBC tiene triggers de update/delete o reglas, memos, autoincrementales
+     y campos `V`/`Q`. Ver `docs/vfp/5a_diferencial.prg`.
+   - *5b:* memos FPT (escribir bloques nuevos, nunca reutilizar).
+   - *5c:* altas y mantenimiento del CDX (inserción y división de nodos).
 6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP,
    comprobados contra VFP real.
 

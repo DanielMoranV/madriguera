@@ -1,6 +1,7 @@
 //! Tablas DBF.
 
 mod cabecera;
+pub(crate) mod codificar;
 mod tabla;
 mod valor;
 

@@ -10,7 +10,8 @@ use madriguera::dbf::{Campo, Registro, Tabla};
 use madriguera::expr::Tipo;
 use madriguera::indice::{valor_desde_texto, InformeValidacion, TagIndice};
 use madriguera::{
-    Codepage, Configuracion, Criterio, ModoBusqueda, OpcionesApertura, Sobre, Valor, Via,
+    Cambio, Codepage, Configuracion, Criterio, Ejecucion, Escritor, ModoBusqueda, OpcionesApertura,
+    Sobre, Valor, Via,
 };
 use serde_json::{json, Map, Value};
 
@@ -113,6 +114,85 @@ enum Comando {
         #[arg(long)]
         tablas: bool,
     },
+    /// Muestra qué se puede escribir en una tabla de una fuente de pruebas y
+    /// por qué no lo demás (índices, triggers y reglas del DBC, memos).
+    Escribible {
+        /// Tabla `fuente.tabla` de una fuente con modo = "escritura".
+        tabla: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cambia campos de un registro (REPLACE). Sin --aplicar solo simula.
+    ///
+    /// Los valores se escriben como en `buscar` (fechas AAAA-MM-DD, lógicos
+    /// T/F...); `CAMPO=` deja el campo en blanco y `CAMPO=NULL` lo pone a NULL.
+    Cambiar {
+        tabla: String,
+        #[command(flatten)]
+        localizar: Localizar,
+        /// CAMPO=valor; se puede repetir.
+        #[arg(long = "poner", required = true, value_name = "CAMPO=VALOR")]
+        poner: Vec<String>,
+        #[command(flatten)]
+        aplicar: Aplicar,
+    },
+    /// Baja lógica de un registro (DELETE). Sin --aplicar solo simula.
+    Borrar {
+        tabla: String,
+        #[command(flatten)]
+        localizar: Localizar,
+        #[command(flatten)]
+        aplicar: Aplicar,
+    },
+    /// Recupera un registro borrado (RECALL). Sin --aplicar solo simula.
+    Recuperar {
+        tabla: String,
+        #[command(flatten)]
+        localizar: Localizar,
+        #[command(flatten)]
+        aplicar: Aplicar,
+    },
+}
+
+/// Cómo localizar el registro a escribir.
+#[derive(clap::Args)]
+#[group(required = true, multiple = false)]
+struct Localizar {
+    /// Número de registro físico (RECNO).
+    #[arg(long)]
+    recno: Option<u32>,
+    /// CAMPO=valor que debe identificar exactamente un registro (se busca
+    /// por índice si hay tag, verificando contra los datos).
+    #[arg(long, value_name = "CAMPO=VALOR")]
+    donde: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct Aplicar {
+    /// Escribir de verdad. Sin esta opción solo se muestra el resultado.
+    #[arg(long)]
+    aplicar: bool,
+    /// Registro de auditoría (JSONL) al que se añade cada escritura. Por
+    /// omisión, madriguera-auditoria.jsonl junto al archivo de configuración.
+    #[arg(long)]
+    auditoria: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operacion {
+    Cambiar,
+    Borrar,
+    Recuperar,
+}
+
+impl Operacion {
+    fn nombre(self) -> &'static str {
+        match self {
+            Operacion::Cambiar => "cambiar",
+            Operacion::Borrar => "borrar",
+            Operacion::Recuperar => "recuperar",
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -285,8 +365,318 @@ fn ejecutar(cli: Cli) -> Res<()> {
             };
             listar_fuentes(&cfg, tablas)?;
         }
+        Comando::Escribible { tabla, json } => {
+            let e = abrir_escritura(&tabla, config.as_ref())?;
+            mostrar_escribible(&e, json)?;
+        }
+        Comando::Cambiar {
+            tabla,
+            localizar,
+            poner,
+            aplicar,
+        } => {
+            let ruta_config = ruta_config(cli.config.as_deref());
+            escribir(
+                &tabla,
+                config.as_ref(),
+                ruta_config.as_deref(),
+                Operacion::Cambiar,
+                &localizar,
+                &poner,
+                &aplicar,
+            )?;
+        }
+        Comando::Borrar {
+            tabla,
+            localizar,
+            aplicar,
+        } => {
+            let ruta_config = ruta_config(cli.config.as_deref());
+            escribir(
+                &tabla,
+                config.as_ref(),
+                ruta_config.as_deref(),
+                Operacion::Borrar,
+                &localizar,
+                &[],
+                &aplicar,
+            )?;
+        }
+        Comando::Recuperar {
+            tabla,
+            localizar,
+            aplicar,
+        } => {
+            let ruta_config = ruta_config(cli.config.as_deref());
+            escribir(
+                &tabla,
+                config.as_ref(),
+                ruta_config.as_deref(),
+                Operacion::Recuperar,
+                &localizar,
+                &[],
+                &aplicar,
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Ruta del archivo de configuración que usa [`cargar_config`].
+fn ruta_config(explicita: Option<&Path>) -> Option<PathBuf> {
+    if let Some(r) = explicita {
+        return Some(r.to_path_buf());
+    }
+    if let Some(r) = std::env::var_os("MADRIGUERA_CONFIG") {
+        return Some(PathBuf::from(r));
+    }
+    let local = Path::new("madriguera.toml");
+    local.is_file().then(|| local.to_path_buf())
+}
+
+/// Solo `fuente.tabla`: escribir exige una fuente de pruebas configurada.
+fn abrir_escritura(tabla: &str, config: Option<&Configuracion>) -> Res<Escritor> {
+    let Some(cfg) = config else {
+        return Err(
+            "escribir requiere un archivo de configuración con una fuente en modo \
+                    escritura (usar --config o madriguera.toml)"
+                .into(),
+        );
+    };
+    if !tabla.contains('.') || tabla.contains(['/', '\\']) {
+        return Err(format!(
+            "{tabla:?}: para escribir se indica la tabla como fuente.tabla, no como ruta"
+        )
+        .into());
+    }
+    Ok(cfg.abrir_escritura(tabla)?)
+}
+
+fn mostrar_escribible(e: &Escritor, json: bool) -> Res<()> {
+    let bloqueados = e.campos_bloqueados();
+    let libres: Vec<&str> = e
+        .tabla()
+        .esquema()
+        .campos()
+        .iter()
+        .map(|c| c.nombre.as_str())
+        .filter(|n| !bloqueados.contains_key(*n))
+        .collect();
+    if json {
+        let v = json!({
+            "tabla": e.tabla().ruta().display().to_string(),
+            "cambios": e.bloqueo_cambios().map_or(json!(true), |m| json!({"no": m})),
+            "bajas": e.bloqueo_bajas().map_or(json!(true), |m| json!({"no": m})),
+            "campos_libres": if e.bloqueo_cambios().is_some() { json!([]) } else { json!(libres) },
+            "campos_bloqueados": bloqueados,
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    println!("tabla            {}", e.tabla().ruta().display());
+    match e.bloqueo_cambios() {
+        None => println!(
+            "cambios          sí, en {} de {} campos",
+            libres.len(),
+            libres.len() + bloqueados.len()
+        ),
+        Some(m) => println!("cambios          no: {m}"),
+    }
+    match e.bloqueo_bajas() {
+        None => println!("bajas/recall     sí"),
+        Some(m) => println!("bajas/recall     no: {m}"),
+    }
+    if e.bloqueo_cambios().is_none() {
+        println!();
+        println!("campos que se pueden cambiar:");
+        println!("  {}", libres.join(" "));
+    }
+    if !bloqueados.is_empty() {
+        println!();
+        println!("campos bloqueados:");
+        let ancho = bloqueados.keys().map(String::len).max().unwrap_or(0);
+        for (c, m) in bloqueados {
+            println!("  {c:ancho$}  {m}");
+        }
+    }
+    Ok(())
+}
+
+fn partir_asignacion(s: &str) -> Res<(&str, &str)> {
+    s.split_once('=')
+        .map(|(c, v)| (c.trim(), v))
+        .filter(|(c, _)| !c.is_empty())
+        .ok_or_else(|| format!("{s:?} no tiene la forma CAMPO=valor").into())
+}
+
+/// Interpreta un valor escrito en la línea de comandos para un campo.
+fn valor_para(t: &Tabla, campo: &str, texto: &str) -> Res<Valor> {
+    if texto.is_empty() {
+        return Ok(Valor::Vacio);
+    }
+    if texto == "NULL" {
+        return Ok(Valor::Nulo);
+    }
+    let tipo = t.tipo_busqueda(Sobre::Campo(campo))?;
+    Ok(valor_desde_texto(tipo, texto)?)
+}
+
+fn escribir(
+    tabla: &str,
+    config: Option<&Configuracion>,
+    ruta_config: Option<&Path>,
+    op: Operacion,
+    localizar: &Localizar,
+    poner: &[String],
+    aplicar: &Aplicar,
+) -> Res<()> {
+    let mut e = abrir_escritura(tabla, config)?;
+    // Rechazar antes de buscar nada.
+    match op {
+        Operacion::Cambiar => {
+            if let Some(m) = e.bloqueo_cambios() {
+                return Err(format!("{tabla}: no se pueden cambiar campos: {m}").into());
+            }
+        }
+        Operacion::Borrar | Operacion::Recuperar => {
+            if let Some(m) = e.bloqueo_bajas() {
+                return Err(format!("{tabla}: no se puede {}: {m}", op.nombre()).into());
+            }
+        }
+    }
+    let mut campos: Vec<(String, Valor)> = Vec::new();
+    for p in poner {
+        let (c, v) = partir_asignacion(p)?;
+        if let Some(m) = e.campos_bloqueados().get(&c.to_ascii_uppercase()) {
+            return Err(format!(
+                "el campo {} no se puede cambiar: {m}",
+                c.to_ascii_uppercase()
+            )
+            .into());
+        }
+        campos.push((c.to_string(), valor_para(e.tabla(), c, v)?));
+    }
+
+    let (numero, esperado) = match (&localizar.recno, &localizar.donde) {
+        (Some(n), _) => (*n, None),
+        (None, Some(donde)) => {
+            let (c, v) = partir_asignacion(donde)?;
+            let t = e.tabla();
+            let tipo = t.tipo_busqueda(Sobre::Campo(c))?;
+            let b = t.buscar(
+                Sobre::Campo(c),
+                &Criterio::Igual(valor_desde_texto(tipo, v)?),
+                ModoBusqueda::Auto,
+            )?;
+            // Se buscan registros vivos, salvo para recuperar.
+            let candidatos: Vec<_> = b
+                .registros
+                .into_iter()
+                .filter(|r| r.borrado == (op == Operacion::Recuperar))
+                .collect();
+            match candidatos.len() {
+                1 => {
+                    let r = candidatos.into_iter().next().expect("uno");
+                    (r.numero, Some(r))
+                }
+                0 => {
+                    return Err(format!(
+                        "ningún registro {}cumple {donde}",
+                        if op == Operacion::Recuperar {
+                            "borrado "
+                        } else {
+                            ""
+                        }
+                    )
+                    .into())
+                }
+                n => {
+                    let nums: Vec<String> = candidatos
+                        .iter()
+                        .take(10)
+                        .map(|r| r.numero.to_string())
+                        .collect();
+                    return Err(format!(
+                        "{n} registros cumplen {donde} (RECNO {}{}); debe ser exactamente uno",
+                        nums.join(", "),
+                        if n > 10 { "…" } else { "" }
+                    )
+                    .into());
+                }
+            }
+        }
+        (None, None) => return Err("indicar --recno o --donde".into()),
+    };
+
+    let ejecucion = if aplicar.aplicar {
+        Ejecucion::Aplicar
+    } else {
+        Ejecucion::Simular
+    };
+    let pares: Vec<(&str, Valor)> = campos
+        .iter()
+        .map(|(c, v)| (c.as_str(), v.clone()))
+        .collect();
+    let cambio = match op {
+        Operacion::Cambiar => e.cambiar(numero, &pares, esperado.as_ref(), ejecucion)?,
+        Operacion::Borrar => e.borrar(numero, esperado.as_ref(), ejecucion)?,
+        Operacion::Recuperar => e.recuperar(numero, esperado.as_ref(), ejecucion)?,
+    };
+    let informe = informe_cambio(tabla, op, &cambio, aplicar.aplicar);
+    println!("{}", serde_json::to_string_pretty(&informe)?);
+
+    if cambio.escrito {
+        let ruta = match &aplicar.auditoria {
+            Some(r) => r.clone(),
+            None => ruta_config
+                .and_then(Path::parent)
+                .map(|p| p.join("madriguera-auditoria.jsonl"))
+                .unwrap_or_else(|| PathBuf::from("madriguera-auditoria.jsonl")),
+        };
+        let mut linea = informe;
+        linea["fecha"] = json!(chrono::Local::now().to_rfc3339());
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ruta)
+            .map_err(|err| {
+                format!(
+                    "se escribió el registro pero no la auditoría en {}: {err}",
+                    ruta.display()
+                )
+            })?;
+        writeln!(f, "{}", serde_json::to_string(&linea)?).map_err(|err| {
+            format!(
+                "se escribió el registro pero no la auditoría en {}: {err}",
+                ruta.display()
+            )
+        })?;
+        eprintln!("escrito; auditoría en {}", ruta.display());
+    } else if aplicar.aplicar {
+        eprintln!("sin cambios: el registro ya tenía esos valores");
+    } else {
+        eprintln!("simulación: no se escribió nada (usar --aplicar)");
+    }
+    Ok(())
+}
+
+fn informe_cambio(tabla: &str, op: Operacion, c: &Cambio, aplicar: bool) -> Value {
+    let mut cambios = Map::new();
+    for (campo, antes, despues) in c.diferencias() {
+        cambios.insert(
+            campo.to_string(),
+            json!({ "antes": antes, "despues": despues }),
+        );
+    }
+    json!({
+        "tabla": tabla,
+        "operacion": op.nombre(),
+        "recno": c.numero,
+        "aplicar": aplicar,
+        "escrito": c.escrito,
+        "borrado": { "antes": c.antes.borrado, "despues": c.despues.borrado },
+        "cambios": cambios,
+    })
 }
 
 fn cargar_config(explicita: Option<&Path>) -> Res<Option<Configuracion>> {

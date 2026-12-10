@@ -196,12 +196,31 @@ impl Tabla {
 
     /// Abre una tabla del disco (local o carpeta compartida).
     pub fn abrir_con(ruta: impl AsRef<Path>, opciones: OpcionesApertura) -> Resultado<Self> {
-        let ruta = ruta.as_ref();
-        let origen: Arc<dyn Origen> = Arc::new(Archivo::abrir(ruta)?);
+        let origen: Arc<dyn Origen> = Arc::new(Archivo::abrir(ruta.as_ref())?);
+        Self::abrir_sobre(origen, opciones)
+    }
+
+    /// Como [`Tabla::abrir_con`], sobre un origen ya abierto: busca el memo y
+    /// el `.cdx` junto a la ruta del origen.
+    pub(crate) fn abrir_sobre(
+        origen: Arc<dyn Origen>,
+        opciones: OpcionesApertura,
+    ) -> Resultado<Self> {
+        let ruta = origen.ruta().to_path_buf();
+        let ruta = ruta.as_path();
         let ruta_memo = if opciones.abrir_memo {
-            match resolver_hermano(ruta, "fpt")? {
-                Some(p) => Some(p),
-                None => resolver_hermano(ruta, "dbt")?,
+            let es_dbc = ruta
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dbc"));
+            if es_dbc {
+                // El contenedor de base de datos guarda sus memos en `.dct`.
+                resolver_hermano(ruta, "dct")?
+            } else {
+                match resolver_hermano(ruta, "fpt")? {
+                    Some(p) => Some(p),
+                    None => resolver_hermano(ruta, "dbt")?,
+                }
             }
         } else {
             None
@@ -463,7 +482,8 @@ impl Tabla {
         Ok(())
     }
 
-    fn offset(&self, numero: u32) -> u64 {
+    /// Posición del registro `numero` en el archivo.
+    pub(crate) fn offset(&self, numero: u32) -> u64 {
         self.cabecera.longitud_cabecera as u64
             + (numero as u64 - 1) * self.cabecera.longitud_registro as u64
     }
@@ -570,26 +590,45 @@ impl Tabla {
         })
     }
 
+    /// Bytes de un memo sin decodificar, a partir de los bytes crudos del
+    /// registro. `None` si el campo está vacío. Un puntero o bloque dañado, o
+    /// la falta del archivo memo, es un error.
+    pub fn memo_crudo(&self, registro: &[u8], campo: &str) -> Resultado<Option<Vec<u8>>> {
+        let campo = self
+            .cabecera
+            .campos
+            .iter()
+            .find(|c| c.nombre.eq_ignore_ascii_case(campo) && c.tipo.usa_memo())
+            .ok_or_else(|| Error::BusquedaInvalida(format!("{campo} no es un campo memo")))?;
+        let crudo = registro
+            .get(campo.desplazamiento..campo.desplazamiento + campo.longitud)
+            .ok_or_else(|| Error::BusquedaInvalida("registro más corto que el campo".into()))?;
+        let invalido = |motivo: String| Error::MemoInvalido {
+            ruta: self.ruta().to_path_buf(),
+            motivo: format!("campo {}: {motivo}", campo.nombre),
+        };
+        let bloque = bloque_memo(crudo).map_err(invalido)?;
+        if bloque == 0 {
+            return Ok(None);
+        }
+        let Some(memo) = &self.memo else {
+            return Err(invalido("no hay archivo memo".into()));
+        };
+        match memo.leer(bloque)? {
+            LecturaMemo::Vacio => Ok(None),
+            LecturaMemo::Invalido(m) => Err(invalido(m)),
+            LecturaMemo::Contenido(m) => Ok(Some(m.datos)),
+        }
+    }
+
     fn decodificar_memo(&self, campo: &Campo, crudo: &[u8]) -> Resultado<Valor> {
         let invalido = |motivo: String| Valor::Invalido {
             bruto: crudo.to_vec(),
             motivo,
         };
-        // VFP guarda el número de bloque en 4 bytes binarios; dBase y FoxPro 2
-        // en 10 dígitos ASCII.
-        let bloque = if crudo.len() == 4 {
-            u32::from_le_bytes([crudo[0], crudo[1], crudo[2], crudo[3]])
-        } else {
-            let texto = String::from_utf8_lossy(crudo);
-            let texto = texto.trim_matches(|c: char| c == ' ' || c == '\0');
-            if texto.is_empty() {
-                0
-            } else {
-                match texto.parse::<u32>() {
-                    Ok(n) => n,
-                    Err(_) => return Ok(invalido("puntero de memo no numérico".into())),
-                }
-            }
+        let bloque = match bloque_memo(crudo) {
+            Ok(b) => b,
+            Err(m) => return Ok(invalido(m)),
         };
         if bloque == 0 {
             return Ok(Valor::Vacio);
@@ -736,7 +775,23 @@ fn contar_fisicos(cabecera: &Cabecera, tamano: u64) -> (u32, u64) {
     ((datos / lr).min(u32::MAX as u64) as u32, datos % lr)
 }
 
-fn bit_activo(flags: &[u8], bit: usize) -> bool {
+/// Número de bloque de un campo memo. VFP lo guarda en 4 bytes binarios;
+/// dBase y FoxPro 2 en 10 dígitos ASCII. 0 es vacío.
+fn bloque_memo(crudo: &[u8]) -> Result<u32, String> {
+    if crudo.len() == 4 {
+        return Ok(u32::from_le_bytes([crudo[0], crudo[1], crudo[2], crudo[3]]));
+    }
+    let texto = String::from_utf8_lossy(crudo);
+    let texto = texto.trim_matches(|c: char| c == ' ' || c == '\0');
+    if texto.is_empty() {
+        return Ok(0);
+    }
+    texto
+        .parse::<u32>()
+        .map_err(|_| "puntero de memo no numérico".to_string())
+}
+
+pub(crate) fn bit_activo(flags: &[u8], bit: usize) -> bool {
     flags
         .get(bit / 8)
         .is_some_and(|byte| byte & (1 << (bit % 8)) != 0)

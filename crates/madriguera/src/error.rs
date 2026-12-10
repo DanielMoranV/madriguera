@@ -85,6 +85,25 @@ pub enum Error {
 
     #[error("configuración inválida: {0}")]
     Configuracion(String),
+
+    /// La escritura pedida no se puede hacer sin romper algo que el motor no
+    /// mantiene todavía (índice, trigger o regla del DBC, memo...). No se
+    /// escribe nada.
+    #[error("{tabla}: escritura no permitida: {motivo}")]
+    EscrituraNoPermitida { tabla: PathBuf, motivo: String },
+
+    /// El valor no se puede guardar en el campo sin perder información.
+    #[error("valor no válido para {campo}: {motivo}")]
+    ValorNoValido { campo: String, motivo: String },
+
+    /// El registro no tiene los valores que se esperaban: otro proceso lo
+    /// cambió entre la lectura y la escritura. No se escribe nada.
+    #[error("{tabla}: el registro {numero} cambió: {motivo}")]
+    RegistroCambio {
+        tabla: PathBuf,
+        numero: u32,
+        motivo: String,
+    },
 }
 
 impl Error {

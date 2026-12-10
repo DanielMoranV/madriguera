@@ -23,9 +23,11 @@
 pub mod arrow;
 pub mod cdx;
 pub mod codepage;
+pub mod dbc;
 pub mod dbf;
 pub mod error;
 pub mod es;
+pub mod escritura;
 pub mod expr;
 pub mod fuentes;
 pub mod indice;
@@ -33,7 +35,9 @@ pub mod memo;
 
 pub use cdx::Control;
 pub use codepage::Codepage;
+pub use dbc::Dbc;
 pub use dbf::{OpcionesApertura, Registro, Tabla, Valor};
 pub use error::{Error, Resultado};
+pub use escritura::{Cambio, Ejecucion, Escritor};
 pub use fuentes::Configuracion;
 pub use indice::{Busqueda, Criterio, Indice, ModoBusqueda, Sobre, Via};

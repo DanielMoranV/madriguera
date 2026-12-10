@@ -128,7 +128,9 @@ alguna expresión de índice. Se comprobó en la tabla de documentos del
 laboratorio: sus campos lógicos no participan en el índice
 (`dbf_writer/PLAN.md`, sección 2).
 
-- **Pendiente (fase de escritura).**
+- **Aplicado (fase 5a):** `Escritor` bloquea cada campo que aparece en la
+  expresión o el filtro `FOR` de un tag (`Expresion::campos_usados`), y toda la
+  tabla si algún tag no se entiende. `madriguera escribible` lo muestra.
 
 ## Red y CIFS
 
@@ -196,11 +198,33 @@ El número de registro no sirve como identidad en tablas vivas. Se localiza por
 clave de negocio y se relee el registro una vez tomado el bloqueo
 (`dbf_writer/PLAN.md`, sección 6).
 
+### 20b. Los triggers del DBC no los ejecuta nadie más
+
+VFP ejecuta los triggers de update, delete e insert del DBC en cada escritura;
+en Sisclin son de integridad referencial (`__ri_update_sc0011()`,
+`__ri_delete_sc0011()`) en sc0011, sc0015, sc0017, sc0019 y sc00f7. Quien
+escribe los archivos directamente se los salta y puede dejar hijos huérfanos.
+El `.dct` guarda además código viejo de procedimientos que ya no está enganchado
+a ninguna tabla: lo que cuenta son las propiedades de cada objeto, no buscar
+texto en el memo.
+
+- **Aplicado (fase 5a):** el módulo `dbc` lee las propiedades (id 15 update,
+  16 delete, 9 regla) y `Escritor` rechaza los cambios o bajas afectados. Una
+  propiedad desconocida también bloquea.
+
+### 20c. Cómo deja VFP los valores en blanco
+
+En las tablas reales: `T` en blanco son 8 bytes a cero; `D`, `N` y `L` en
+blanco son espacios. El escritor hace lo mismo.
+
 ### 20. Lo que falta comprobar
 
 - Que los rangos que bloquea el escritor sean **los mismos** que bloquea
   FoxPro. Si no lo son, los bloqueos no se excluyen entre sí.
 - Escribir mientras FoxPro tiene la tabla abierta.
+- Que un campo NULL quede con los mismos bytes que deja VFP (el escritor pone
+  el bit en `_NullFlags` y deja el campo en blanco) y el formato de `V`/`Q`.
+  Lo responde `docs/vfp/5a_diferencial.prg`.
 
 ## Operación
 

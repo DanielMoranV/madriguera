@@ -105,6 +105,108 @@ impl Origen for Archivo {
     }
 }
 
+/// Archivo abierto en lectura y escritura, para las fuentes de pruebas.
+///
+/// Escribe por posición, igual que lee: nunca usa el cursor implícito.
+#[derive(Debug)]
+pub struct ArchivoEscritura {
+    ruta: PathBuf,
+    archivo: File,
+}
+
+impl ArchivoEscritura {
+    /// Abre un archivo existente en lectura y escritura. No lo crea.
+    pub fn abrir(ruta: impl AsRef<Path>) -> Resultado<Self> {
+        let ruta = ruta.as_ref().to_path_buf();
+        let archivo = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ruta)
+            .map_err(|e| Error::de_es(&ruta, e))?;
+        Ok(Self { ruta, archivo })
+    }
+
+    /// Escribe todos los bytes en `offset`.
+    pub fn escribir_en(&self, offset: u64, bytes: &[u8]) -> Resultado<()> {
+        let mut total = 0;
+        while total < bytes.len() {
+            let n = escribir_en_plataforma(&self.archivo, &bytes[total..], offset + total as u64)
+                .map_err(|e| Error::de_es_lectura(&self.ruta, e))?;
+            if n == 0 {
+                return Err(Error::Es {
+                    ruta: self.ruta.clone(),
+                    fuente: std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "la escritura no avanzó",
+                    ),
+                });
+            }
+            total += n;
+        }
+        Ok(())
+    }
+
+    /// Lleva a disco lo escrito (`fsync` de los datos). Es lo que ordena las
+    /// escrituras: ver `docs/LECCIONES.md`, 17.
+    pub fn sincronizar(&self) -> Resultado<()> {
+        self.archivo
+            .sync_data()
+            .map_err(|e| Error::de_es(&self.ruta, e))
+    }
+}
+
+impl Origen for ArchivoEscritura {
+    fn ruta(&self) -> &Path {
+        &self.ruta
+    }
+
+    fn leer_en(&self, offset: u64, buf: &mut [u8]) -> Resultado<usize> {
+        let mut total = 0;
+        while total < buf.len() {
+            let n = leer_en_plataforma(&self.archivo, &mut buf[total..], offset + total as u64)
+                .map_err(|e| Error::de_es_lectura(&self.ruta, e))?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        Ok(total)
+    }
+
+    fn firma(&self) -> Resultado<Firma> {
+        let meta = self
+            .archivo
+            .metadata()
+            .map_err(|e| Error::de_es(&self.ruta, e))?;
+        Ok(Firma {
+            tamano: meta.len(),
+            modificado: meta.modified().ok(),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn escribir_en_plataforma(archivo: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    loop {
+        match archivo.write_at(buf, offset) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            r => return r,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn escribir_en_plataforma(archivo: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    loop {
+        match archivo.seek_write(buf, offset) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            r => return r,
+        }
+    }
+}
+
 #[cfg(unix)]
 fn leer_en_plataforma(archivo: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
     use std::os::unix::fs::FileExt;

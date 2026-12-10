@@ -25,6 +25,7 @@ use crate::codepage::Codepage;
 use crate::dbf::{OpcionesApertura, Tabla};
 use crate::error::{Error, Resultado};
 use crate::es::resolver_nombre;
+use crate::escritura::Escritor;
 
 /// Permiso de una fuente.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -160,6 +161,16 @@ impl Configuracion {
         })?;
         self.fuente(fuente)?.abrir(tabla)
     }
+
+    /// Abre para escribir una tabla por nombre calificado `fuente.tabla`.
+    pub fn abrir_escritura(&self, calificado: &str) -> Resultado<Escritor> {
+        let (fuente, tabla) = calificado.split_once('.').ok_or_else(|| {
+            Error::Configuracion(format!(
+                "{calificado:?} no es un nombre calificado (fuente.tabla)"
+            ))
+        })?;
+        self.fuente(fuente)?.abrir_escritura(tabla)
+    }
 }
 
 /// Una fuente configurada.
@@ -221,6 +232,25 @@ impl Fuente<'_> {
 
     pub fn abrir(&self, tabla: &str) -> Resultado<Tabla> {
         Tabla::abrir_con(self.ruta_tabla(tabla)?, self.opciones())
+    }
+
+    /// Abre una tabla para escribir. Solo en fuentes con `modo = "escritura"`,
+    /// que la validación de la configuración obliga a ser copias de pruebas.
+    pub fn abrir_escritura(&self, tabla: &str) -> Resultado<Escritor> {
+        if self.def.modo != Modo::Escritura {
+            return Err(Error::Configuracion(format!(
+                "la fuente {} es de solo lectura; para escribir, declararla con \
+                 modo = \"escritura\" y prueba_de",
+                self.nombre
+            )));
+        }
+        if self.def.prueba_de.is_none() {
+            return Err(Error::Configuracion(format!(
+                "la fuente {} no declara prueba_de",
+                self.nombre
+            )));
+        }
+        Escritor::abrir(&self.ruta_tabla(tabla)?, self.opciones())
     }
 }
 

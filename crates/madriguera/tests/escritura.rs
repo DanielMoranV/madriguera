@@ -1,0 +1,611 @@
+//! Escritura en fuentes de pruebas (fase 5a): cambios de campos no
+//! indexados, bajas y recuperaciones, y todo lo que se debe rechazar.
+
+mod comun;
+
+use std::path::{Path, PathBuf};
+
+use chrono::{Datelike, NaiveDate};
+use comun::cdx::{ConstructorCdx, TagDef};
+use comun::{ConstructorDbf, ConstructorFpt};
+use madriguera::dbf::{TABLA_CDX, TABLA_DBC};
+use madriguera::{Configuracion, Ejecucion, Error, Escritor, Tabla, Valor};
+use rust_decimal::Decimal;
+
+const CONFIG: &str = r#"
+[fuentes.prod]
+ruta = "prod"
+
+[fuentes.prueba]
+ruta = "prueba"
+modo = "escritura"
+prueba_de = "prod"
+"#;
+
+struct Entorno {
+    dir: tempfile::TempDir,
+    cfg: Configuracion,
+}
+
+impl Entorno {
+    fn nuevo() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("prod")).unwrap();
+        std::fs::create_dir(dir.path().join("prueba")).unwrap();
+        let cfg = Configuracion::desde_toml(CONFIG, dir.path()).unwrap();
+        Self { dir, cfg }
+    }
+    fn carpeta(&self) -> PathBuf {
+        self.dir.path().join("prueba")
+    }
+    fn abrir(&self, tabla: &str) -> Escritor {
+        self.cfg
+            .abrir_escritura(&format!("prueba.{tabla}"))
+            .unwrap()
+    }
+}
+
+/// Tabla con índice sobre NUM_DOC: 5 registros, el 3 borrado.
+fn tabla_con_indice(dir: &Path, tags: Vec<TagDef>) -> PathBuf {
+    let mut t = ConstructorDbf::vfp()
+        .campo("NUM_DOC", b'C', 6, 0)
+        .campo("NOMBRE", b'C', 10, 0)
+        .campo("IMPORTE", b'N', 8, 2)
+        .campo("FECHA", b'D', 8, 0)
+        .campo("PAGADO", b'L', 1, 0);
+    t.flags = TABLA_CDX;
+    for i in 1..=5u32 {
+        let doc = format!("D{i:05}");
+        let bandera = if i == 3 { b'*' } else { b' ' };
+        t = t.registro(
+            bandera,
+            &[doc.as_bytes(), b"ANA", b"   10.00", b"20260101", b"F"],
+        );
+    }
+    let ruta = t.escribir(dir, "docs.dbf");
+    let mut c = ConstructorCdx::nuevo(5);
+    for tag in tags {
+        c = c.tag(tag);
+    }
+    c.escribir(dir, "docs.cdx");
+    ruta
+}
+
+fn tag_doc() -> TagDef {
+    let mut t = TagDef::nuevo("NUM_DOC", "NUM_DOC", 6, b' ');
+    for i in 1..=5u32 {
+        t = t.entrada(format!("D{i:05}").as_bytes(), i);
+    }
+    t
+}
+
+fn indice_correcto(t: &Tabla) -> bool {
+    let i = t.indice().unwrap().unwrap();
+    i.tags()
+        .iter()
+        .all(|tag| i.validar(t, tag, 5).unwrap().correcto())
+}
+
+fn texto(s: &str) -> Valor {
+    Valor::Texto(s.into())
+}
+
+fn numero(s: &str) -> Valor {
+    Valor::Numero(s.parse::<Decimal>().unwrap())
+}
+
+/// Posiciones de los bytes distintos entre dos archivos del mismo tamaño.
+fn bytes_distintos(a: &[u8], b: &[u8]) -> Vec<usize> {
+    assert_eq!(a.len(), b.len(), "el tamaño del archivo cambió");
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .filter(|(_, (x, y))| x != y)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[test]
+fn cambio_de_campos_libres() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let antes = std::fs::read(&ruta).unwrap();
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_cambios().is_none());
+    assert!(w.campos_bloqueados().contains_key("NUM_DOC"));
+
+    let c = w
+        .cambiar(
+            2,
+            &[("nombre", texto("Peña")), ("IMPORTE", numero("-3.5"))],
+            None,
+            Ejecucion::Aplicar,
+        )
+        .unwrap();
+    assert!(c.escrito);
+    assert_eq!(c.diferencias().len(), 2);
+
+    let despues = std::fs::read(&ruta).unwrap();
+    let t = Tabla::abrir(&ruta).unwrap();
+    let lc = t.cabecera().longitud_cabecera;
+    let lr = t.cabecera().longitud_registro;
+    let registro2 = lc + lr..lc + 2 * lr;
+    for i in bytes_distintos(&antes, &despues) {
+        assert!(
+            (1..=3).contains(&i) || registro2.contains(&i),
+            "byte {i} fuera del registro 2 y de la fecha de cabecera"
+        );
+    }
+    let hoy = chrono::Local::now().date_naive();
+    assert_eq!(
+        &despues[1..4],
+        &[(hoy.year() % 100) as u8, hoy.month() as u8, hoy.day() as u8]
+    );
+    assert_eq!(*despues.last().unwrap(), 0x1A);
+
+    let r = t.registro(2).unwrap();
+    assert_eq!(r.valor("NOMBRE"), Some(&texto("Peña")));
+    assert_eq!(r.valor("IMPORTE"), Some(&numero("-3.50")));
+    assert_eq!(&despues[lc + lr + 17..lc + lr + 25], b"   -3.50");
+    assert!(indice_correcto(&t));
+}
+
+#[test]
+fn simular_no_toca_el_archivo() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let antes = std::fs::read(&ruta).unwrap();
+    let mut w = e.abrir("docs");
+    let c = w
+        .cambiar(1, &[("NOMBRE", texto("LUIS"))], None, Ejecucion::Simular)
+        .unwrap();
+    assert!(!c.escrito);
+    assert_eq!(c.despues.valor("NOMBRE"), Some(&texto("LUIS")));
+    let b = w.borrar(1, None, Ejecucion::Simular).unwrap();
+    assert!(b.despues.borrado && !b.escrito);
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+}
+
+#[test]
+fn sin_cambios_no_escribe() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let antes = std::fs::read(&ruta).unwrap();
+    let mut w = e.abrir("docs");
+    let c = w
+        .cambiar(1, &[("NOMBRE", texto("ANA"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert!(!c.escrito);
+    let r = w.recuperar(1, None, Ejecucion::Aplicar).unwrap();
+    assert!(!r.escrito);
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes, "ni siquiera la fecha");
+}
+
+#[test]
+fn baja_y_recuperacion() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let mut w = e.abrir("docs");
+    assert!(w.borrar(1, None, Ejecucion::Aplicar).unwrap().escrito);
+    assert!(w.recuperar(3, None, Ejecucion::Aplicar).unwrap().escrito);
+    let t = Tabla::abrir(&ruta).unwrap();
+    assert!(t.registro(1).unwrap().borrado);
+    assert!(!t.registro(3).unwrap().borrado);
+    let bytes = std::fs::read(&ruta).unwrap();
+    let lc = t.cabecera().longitud_cabecera;
+    let lr = t.cabecera().longitud_registro;
+    assert_eq!(bytes[lc], b'*');
+    assert_eq!(bytes[lc + 2 * lr], b' ');
+    assert!(indice_correcto(&t));
+}
+
+fn sin_permiso(r: Result<madriguera::Cambio, Error>) -> String {
+    match r {
+        Err(Error::EscrituraNoPermitida { motivo, .. }) => motivo,
+        otro => panic!("se esperaba EscrituraNoPermitida: {otro:?}"),
+    }
+}
+
+#[test]
+fn campo_indexado_se_rechaza() {
+    let e = Entorno::nuevo();
+    let mut nombre = TagDef::nuevo("NOMBRE", "UPPER(NOMBRE)+NUM_DOC", 16, b' ');
+    for i in 1..=5u32 {
+        nombre = nombre.entrada(format!("ANA       D{i:05}").as_bytes(), i);
+    }
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc(), nombre]);
+    let antes = std::fs::read(&ruta).unwrap();
+    let mut w = e.abrir("docs");
+    let m = sin_permiso(w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar));
+    assert!(m.contains("NOMBRE") && m.contains("UPPER(NOMBRE)"), "{m}");
+    sin_permiso(w.cambiar(
+        1,
+        &[("IMPORTE", numero("1")), ("NUM_DOC", texto("X"))],
+        None,
+        Ejecucion::Aplicar,
+    ));
+    assert_eq!(
+        std::fs::read(&ruta).unwrap(),
+        antes,
+        "nada escrito a medias"
+    );
+}
+
+#[test]
+fn filtro_con_deleted_bloquea_bajas() {
+    let e = Entorno::nuevo();
+    let mut activos = TagDef::nuevo("ACTIVOS", "NUM_DOC", 6, b' ');
+    activos.opciones |= 0x08; // FOR
+    activos.filtro = Some("!DELETED()".into());
+    for i in [1u32, 2, 4, 5] {
+        activos = activos.entrada(format!("D{i:05}").as_bytes(), i);
+    }
+    tabla_con_indice(&e.carpeta(), vec![tag_doc(), activos]);
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_cambios().is_none());
+    let m = sin_permiso(w.borrar(1, None, Ejecucion::Aplicar));
+    assert!(m.contains("DELETED"), "{m}");
+    sin_permiso(w.recuperar(3, None, Ejecucion::Aplicar));
+    assert!(
+        w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+}
+
+#[test]
+fn expresion_desconocida_bloquea_toda_la_tabla() {
+    let e = Entorno::nuevo();
+    let mut raro = TagDef::nuevo("RARO", "MIFUNCION(NOMBRE)", 10, b' ');
+    for i in 1..=5u32 {
+        raro = raro.entrada(b"ANA", i);
+    }
+    tabla_con_indice(&e.carpeta(), vec![tag_doc(), raro]);
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_cambios().is_some());
+    sin_permiso(w.cambiar(1, &[("IMPORTE", numero("1"))], None, Ejecucion::Aplicar));
+    sin_permiso(w.borrar(1, None, Ejecucion::Aplicar));
+}
+
+#[test]
+fn cdx_anunciado_y_ausente_bloquea() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    std::fs::remove_file(ruta.with_extension("cdx")).unwrap();
+    let mut w = e.abrir("docs");
+    sin_permiso(w.cambiar(1, &[("IMPORTE", numero("1"))], None, Ejecucion::Aplicar));
+}
+
+#[test]
+fn solo_en_fuentes_de_escritura() {
+    let e = Entorno::nuevo();
+    tabla_con_indice(&e.dir.path().join("prod"), vec![tag_doc()]);
+    match e.cfg.abrir_escritura("prod.docs") {
+        Err(Error::Configuracion(m)) => assert!(m.contains("solo lectura"), "{m}"),
+        otro => panic!("{otro:?}"),
+    }
+}
+
+#[test]
+fn valores_que_no_caben() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let antes = std::fs::read(&ruta).unwrap();
+    let mut w = e.abrir("docs");
+    for (campo, v) in [
+        ("NOMBRE", texto("demasiado largo")),
+        ("IMPORTE", numero("123456.00")),
+        ("IMPORTE", numero("1.005")),
+        ("FECHA", texto("hoy")),
+        ("PAGADO", Valor::Nulo),
+    ] {
+        match w.cambiar(1, &[(campo, v)], None, Ejecucion::Aplicar) {
+            Err(Error::ValorNoValido { campo: c, .. }) => assert_eq!(c, campo),
+            otro => panic!("{campo}: {otro:?}"),
+        }
+    }
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+}
+
+#[test]
+fn registro_distinto_del_esperado() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let mut w = e.abrir("docs");
+    let mut esperado = Tabla::abrir(&ruta).unwrap().registro(2).unwrap();
+    // Válido mientras coincide.
+    w.cambiar(
+        2,
+        &[("IMPORTE", numero("1"))],
+        Some(&esperado),
+        Ejecucion::Simular,
+    )
+    .unwrap();
+    esperado.valores[1] = texto("OTRO");
+    match w.cambiar(
+        2,
+        &[("IMPORTE", numero("1"))],
+        Some(&esperado),
+        Ejecucion::Aplicar,
+    ) {
+        Err(Error::RegistroCambio { numero: 2, .. }) => {}
+        otro => panic!("{otro:?}"),
+    }
+    match w.borrar(
+        3,
+        Some(&Tabla::abrir(&ruta).unwrap().registro(2).unwrap()),
+        Ejecucion::Aplicar,
+    ) {
+        Err(Error::RegistroCambio { numero: 3, .. }) => {}
+        otro => panic!("{otro:?}"),
+    }
+}
+
+#[test]
+fn todos_los_tipos_ida_y_vuelta() {
+    let e = Entorno::nuevo();
+    ConstructorDbf::vfp()
+        .campo("C", b'C', 5, 0)
+        .campo("N", b'N', 7, 3)
+        .campo("F", b'F', 6, 1)
+        .campo("I", b'I', 4, 0)
+        .campo("B", b'B', 8, 2)
+        .campo("Y", b'Y', 8, 4)
+        .campo("D", b'D', 8, 0)
+        .campo("T", b'T', 8, 0)
+        .campo("L", b'L', 1, 0)
+        .registro(
+            b' ',
+            &[b"", b"", b"", &[0; 4], &[0; 8], &[0; 8], b"", &[0; 8], b" "],
+        )
+        .escribir(&e.carpeta(), "tipos.dbf");
+    let mut w = e.abrir("tipos");
+    let fecha = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let fh = fecha.and_hms_milli_opt(8, 30, 15, 125).unwrap();
+    let valores = [
+        ("C", texto("ñandú")),
+        ("N", numero("-12.345")),
+        ("F", numero("3.5")),
+        ("I", Valor::Entero(-7)),
+        ("B", Valor::Doble(2.75)),
+        ("Y", Valor::Moneda("99.0001".parse().unwrap())),
+        ("D", Valor::Fecha(fecha)),
+        ("T", Valor::FechaHora(fh)),
+        ("L", Valor::Logico(true)),
+    ];
+    let pares: Vec<(&str, Valor)> = valores.to_vec();
+    w.cambiar(1, &pares, None, Ejecucion::Aplicar).unwrap();
+    let r = Tabla::abrir(e.carpeta().join("tipos.dbf"))
+        .unwrap()
+        .registro(1)
+        .unwrap();
+    for (campo, v) in &valores {
+        let leido = r.valor(campo).unwrap();
+        match (v, leido) {
+            (Valor::Numero(a), Valor::Numero(b)) => assert_eq!(a, b, "{campo}"),
+            _ => assert_eq!(leido, v, "{campo}"),
+        }
+    }
+    // Y en blanco.
+    let blancos: Vec<(&str, Valor)> = ["C", "N", "D", "T", "L"]
+        .iter()
+        .map(|c| (*c, Valor::Vacio))
+        .collect();
+    w.cambiar(1, &blancos, None, Ejecucion::Aplicar).unwrap();
+    let r = Tabla::abrir(e.carpeta().join("tipos.dbf"))
+        .unwrap()
+        .registro(1)
+        .unwrap();
+    for c in ["N", "D", "T", "L"] {
+        assert_eq!(r.valor(c), Some(&Valor::Vacio), "{c}");
+    }
+    assert_eq!(r.valor("C"), Some(&texto("")));
+}
+
+#[test]
+fn nulos_en_nullflags() {
+    let e = Entorno::nuevo();
+    // FECHA admite NULL (bit 0) y NOTA también (bit 1).
+    ConstructorDbf::vfp()
+        .campo_flags("FECHA", b'D', 8, 0, 0x02)
+        .campo_flags("NOTA", b'C', 4, 0, 0x02)
+        .campo_flags("_NullFlags", b'0', 1, 0, 0x05)
+        .registro(b' ', &[b"20260101", b"x", &[0]])
+        .escribir(&e.carpeta(), "nulos.dbf");
+    let ruta = e.carpeta().join("nulos.dbf");
+    let mut w = e.abrir("nulos");
+    assert!(!w.campos_bloqueados().contains_key("_NULLFLAGS"));
+    w.cambiar(1, &[("NOTA", Valor::Nulo)], None, Ejecucion::Aplicar)
+        .unwrap();
+    let r = Tabla::abrir(&ruta).unwrap().registro(1).unwrap();
+    assert_eq!(r.valor("NOTA"), Some(&Valor::Nulo));
+    assert_ne!(r.valor("FECHA"), Some(&Valor::Nulo));
+    let t = Tabla::abrir(&ruta).unwrap();
+    let nf = t.cabecera().longitud_cabecera + 1 + 8 + 4;
+    assert_eq!(std::fs::read(&ruta).unwrap()[nf], 0b10);
+
+    w.cambiar(1, &[("NOTA", texto("ok"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    let r = Tabla::abrir(&ruta).unwrap().registro(1).unwrap();
+    assert_eq!(r.valor("NOTA"), Some(&texto("ok")));
+    assert_eq!(std::fs::read(&ruta).unwrap()[nf], 0);
+}
+
+#[test]
+fn memos_y_autoincrementales_no_se_cambian() {
+    let e = Entorno::nuevo();
+    ConstructorDbf::vfp()
+        .campo("NOTA", b'M', 4, 0)
+        .campo_flags("ID", b'I', 4, 0, 0x0C)
+        .campo("X", b'C', 2, 0)
+        .registro(b' ', &[&[0; 4], &[1, 0, 0, 0], b"a"])
+        .escribir(&e.carpeta(), "memo.dbf");
+    let mut w = e.abrir("memo");
+    assert!(w.campos_bloqueados()["NOTA"].contains("memo"));
+    assert!(w.campos_bloqueados()["ID"].contains("autoincremental"));
+    sin_permiso(w.cambiar(1, &[("ID", Valor::Entero(5))], None, Ejecucion::Aplicar));
+    assert!(
+        w.cambiar(1, &[("X", texto("b"))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+}
+
+// ------------------------------------------------------------------- DBC
+
+fn prop(id: u8, valor: &[u8]) -> Vec<u8> {
+    let mut v = ((7 + valor.len()) as u32).to_le_bytes().to_vec();
+    v.extend_from_slice(&[1, 0, id]);
+    v.extend_from_slice(valor);
+    v
+}
+
+/// DBC con la tabla `docs.dbf` (propiedades dadas) y su campo IMPORTE
+/// (propiedades dadas).
+fn dbc(dir: &Path, tabla: &[(u8, &[u8])], campo_importe: &[(u8, &[u8])]) {
+    let mut fpt = ConstructorFpt::nuevo(64);
+    let mut blob_tabla = prop(2, &[1]);
+    blob_tabla.extend(prop(1, b"docs.dbf\0"));
+    for (id, v) in tabla {
+        blob_tabla.extend(prop(*id, v));
+    }
+    let b_tabla = fpt.agregar(1, &blob_tabla);
+    let mut blob_campo = prop(56, b"Importe\0");
+    for (id, v) in campo_importe {
+        blob_campo.extend(prop(*id, v));
+    }
+    let b_campo = fpt.agregar(1, &blob_campo);
+    fpt.escribir(dir, "datos.dct");
+    let fila = |id: i32, padre: i32, tipo: &str, nombre: &str, bloque: u32| {
+        (
+            id.to_le_bytes(),
+            padre.to_le_bytes(),
+            tipo.to_string(),
+            nombre.to_string(),
+            bloque.to_le_bytes(),
+        )
+    };
+    let filas = [
+        fila(1, 1, "Database", "Database", 0),
+        fila(2, 1, "Table", "docs", b_tabla),
+        fila(3, 2, "Field", "importe", b_campo),
+    ];
+    let mut d = ConstructorDbf::vfp()
+        .campo("OBJECTID", b'I', 4, 0)
+        .campo("PARENTID", b'I', 4, 0)
+        .campo("OBJECTTYPE", b'C', 10, 0)
+        .campo("OBJECTNAME", b'C', 128, 0)
+        .campo("PROPERTY", b'M', 4, 0)
+        .campo("CODE", b'M', 4, 0)
+        .campo("RIINFO", b'C', 6, 0)
+        .campo("USER", b'M', 4, 0);
+    for (id, padre, tipo, nombre, bloque) in &filas {
+        d = d.registro(
+            b' ',
+            &[
+                id,
+                padre,
+                tipo.as_bytes(),
+                nombre.as_bytes(),
+                bloque,
+                &[0; 4],
+                b"",
+                &[0; 4],
+            ],
+        );
+    }
+    d.escribir(dir, "DATOS.DBC");
+}
+
+/// Tabla libre de índices que pertenece al DBC `datos.dbc`.
+fn tabla_en_dbc(dir: &Path) {
+    let mut t = ConstructorDbf::vfp()
+        .campo("NOMBRE", b'C', 10, 0)
+        .campo("IMPORTE", b'N', 8, 2)
+        .registro(b' ', &[b"ANA", b"    1.00"]);
+    t.flags = TABLA_DBC;
+    t.backlink = Some("datos.dbc".into());
+    t.escribir(dir, "docs.dbf");
+}
+
+#[test]
+fn dbc_sin_triggers_permite_escribir() {
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    dbc(
+        &e.carpeta(),
+        &[(7, b"comentario\0"), (20, b"nombre\0")],
+        &[(54, b"9999\0")],
+    );
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_cambios().is_none(), "{:?}", w.bloqueo_cambios());
+    assert!(w.bloqueo_bajas().is_none());
+    assert!(w.campos_bloqueados().is_empty());
+    assert!(
+        w.cambiar(1, &[("IMPORTE", numero("2"))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+    assert!(w.borrar(1, None, Ejecucion::Aplicar).unwrap().escrito);
+}
+
+#[test]
+fn dbc_con_triggers_de_integridad() {
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    dbc(
+        &e.carpeta(),
+        &[(16, b"__ri_delete_docs()\0"), (15, b"__ri_update_docs()\0")],
+        &[],
+    );
+    let mut w = e.abrir("docs");
+    let m = sin_permiso(w.cambiar(1, &[("IMPORTE", numero("2"))], None, Ejecucion::Aplicar));
+    assert!(m.contains("__ri_update_docs()"), "{m}");
+    let m = sin_permiso(w.borrar(1, None, Ejecucion::Aplicar));
+    assert!(m.contains("__ri_delete_docs()"), "{m}");
+}
+
+#[test]
+fn dbc_solo_con_trigger_de_delete() {
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    dbc(&e.carpeta(), &[(16, b"borrar()\0")], &[]);
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_cambios().is_none());
+    sin_permiso(w.borrar(1, None, Ejecucion::Aplicar));
+    assert!(
+        w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+}
+
+#[test]
+fn dbc_con_regla_de_campo() {
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    dbc(&e.carpeta(), &[], &[(9, b"importe > 0\0")]);
+    let mut w = e.abrir("docs");
+    assert!(w.campos_bloqueados()["IMPORTE"].contains("importe > 0"));
+    sin_permiso(w.cambiar(1, &[("IMPORTE", numero("2"))], None, Ejecucion::Aplicar));
+    w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar)
+        .unwrap();
+}
+
+#[test]
+fn dbc_con_propiedad_desconocida_bloquea() {
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    dbc(&e.carpeta(), &[(99, b"?\0")], &[]);
+    let w = e.abrir("docs");
+    assert!(w.bloqueo_cambios().unwrap().contains("99"));
+}
+
+#[test]
+fn dbc_ausente_bloquea() {
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    let w = e.abrir("docs");
+    assert!(w.bloqueo_cambios().unwrap().contains("DBC"));
+    assert!(w.bloqueo_bajas().is_some());
+}

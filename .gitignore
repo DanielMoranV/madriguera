@@ -30,3 +30,6 @@ __pycache__/
 *.pyd
 /dist/
 .venv/
+
+# Auditoría de escrituras: puede contener datos reales
+madriguera-auditoria*.jsonl
