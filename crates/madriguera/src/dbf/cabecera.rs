@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! 0      versión (0x30 VFP, 0x31 VFP con autoinc, 0x32 VFP con varchar, 0x03 dBase III, 0xF5 FoxPro 2 con memo...)
-//! 1..3   última actualización AA MM DD (AA = año - 1900)
+//! 1..3   última actualización AA MM DD (VFP y FoxPro: año % 100; dBase III: año - 1900)
 //! 4..7   número de registros según la cabecera (u32 LE) — NO es fiable, ver `Tabla`
 //! 8..9   longitud de la cabecera (u16 LE)
 //! 10..11 longitud del registro, incluido el byte de borrado (u16 LE)
@@ -263,8 +263,7 @@ impl Cabecera {
         }
 
         let mut anomalias = Vec::new();
-        let ultima_actualizacion =
-            NaiveDate::from_ymd_opt(1900 + bytes[1] as i32, bytes[2] as u32, bytes[3] as u32);
+        let ultima_actualizacion = fecha_cabecera(bytes[1], bytes[2], bytes[3]);
         let registros_cabecera = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         let flags = bytes[28];
         let marca_codepage = bytes[29];
@@ -395,4 +394,45 @@ pub enum ErrorCabecera {
         necesarios: usize,
     },
     Invalida(String),
+}
+
+/// Fecha de última actualización de la cabecera.
+///
+/// VFP y FoxPro guardan el año con dos dígitos (23 para 2023); dBase III guarda
+/// `año - 1900` (123 para 2023). Un valor de 100 o más es siempre dBase III; por
+/// debajo se usa una ventana: 80..=99 es 1980..=1999 y 0..=79 es 2000..=2079.
+fn fecha_cabecera(aa: u8, mm: u8, dd: u8) -> Option<NaiveDate> {
+    let aa = i32::from(aa);
+    let anio = if aa < 80 { 2000 + aa } else { 1900 + aa };
+    NaiveDate::from_ymd_opt(anio, u32::from(mm), u32::from(dd))
+}
+
+#[cfg(test)]
+mod pruebas_fecha {
+    use super::fecha_cabecera;
+    use chrono::NaiveDate;
+
+    fn f(a: i32, m: u32, d: u32) -> Option<NaiveDate> {
+        NaiveDate::from_ymd_opt(a, m, d)
+    }
+
+    #[test]
+    fn anio_de_dos_digitos_de_vfp() {
+        assert_eq!(fecha_cabecera(23, 7, 21), f(2023, 7, 21));
+        assert_eq!(fecha_cabecera(0, 1, 1), f(2000, 1, 1));
+        assert_eq!(fecha_cabecera(99, 12, 31), f(1999, 12, 31));
+        assert_eq!(fecha_cabecera(95, 6, 1), f(1995, 6, 1));
+    }
+
+    #[test]
+    fn anio_desde_1900_de_dbase() {
+        assert_eq!(fecha_cabecera(123, 7, 21), f(2023, 7, 21));
+        assert_eq!(fecha_cabecera(100, 1, 1), f(2000, 1, 1));
+    }
+
+    #[test]
+    fn fecha_vacia_o_invalida() {
+        assert_eq!(fecha_cabecera(0, 0, 0), None);
+        assert_eq!(fecha_cabecera(23, 13, 1), None);
+    }
 }
