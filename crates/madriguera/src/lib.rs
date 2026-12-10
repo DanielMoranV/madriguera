@@ -19,6 +19,8 @@
 //! # Ok::<(), madriguera::Error>(())
 //! ```
 
+#[cfg(feature = "arrow")]
+pub mod arrow;
 pub mod cdx;
 pub mod codepage;
 pub mod dbf;

@@ -134,6 +134,7 @@ extensión y sin distinguir mayúsculas.
 | `POST …/{tabla}/buscar` | Varias igualdades en una petición. |
 | `GET …/{tabla}/indices` | Tags del CDX. |
 | `GET …/{tabla}/validar` | Compara los índices con los datos (lee todo: diagnóstico). |
+| `GET …/{tabla}/exportar` | Tabla completa o un tramo en JSONL, CSV o Arrow, en streaming. |
 
 ### Registros
 
@@ -189,6 +190,34 @@ de una página de resultados):
 Responde `{"truncado": false, "resultados": [{"valor", "via", "tag", "motivo", "registros"}, …]}`.
 Los códigos y documentos se envían siempre como texto: un número JSON perdería
 los ceros a la izquierda y se rechaza.
+
+### Exportar
+
+`GET …/exportar` devuelve la tabla en orden físico, sin el límite de
+`max_registros`, a medida que se lee: el servidor no la carga entera en
+memoria (unos 12 MB para 218.000 registros).
+
+| Parámetro | |
+|---|---|
+| `formato` | `jsonl` (por omisión), `csv` o `arrow`. |
+| `desde`, `limite` | Primer registro y cuántos; sin `limite`, hasta el final. |
+| `sin_borrados`, `campos` | Como en `registros`. |
+| `numericos` | Solo Arrow: `decimal` (exacto, por omisión) o `float`. |
+
+- **JSONL** (`application/x-ndjson`): un registro JSON por línea, igual que
+  en `registros`.
+- **CSV** (`text/csv`, UTF-8, separador coma, fin de línea CRLF): cabecera y
+  una fila por registro, con `_recno` y `_deleted` primero. Nulos y datos que
+  no se pudieron interpretar quedan vacíos.
+- **Arrow IPC** (`application/vnd.apache.arrow.stream`): lo leen pyarrow,
+  Polars, DuckDB o pandas. Los tipos son
+  los de la librería de Python (`Decimal128`, `Date32`, `Timestamp`…).
+
+Si falla la lectura a mitad (un archivo que cambia, un error de red con la
+carpeta compartida), la respuesta se **corta** y el cliente ve una descarga
+incompleta, nunca un archivo truncado que parezca bueno. Una exportación
+ocupa una de las `max_concurrentes` consultas mientras dura; si el cliente se
+desconecta, se detiene.
 
 ### Errores
 
@@ -269,6 +298,29 @@ $b = app(Madriguera::class)->buscar('sisclin', 'sc0011', [
 foreach ($b['registros'] as $r) { … }
 ```
 
+Exportar a un archivo sin cargarlo en memoria (Guzzle escribe la respuesta
+directamente con `sink`):
+
+```php
+$ruta = storage_path('app/sc0011.csv');
+Http::baseUrl(config('services.madriguera.url'))
+    ->withToken(config('services.madriguera.token'))
+    ->withOptions(['sink' => $ruta])
+    ->timeout(600)
+    ->get('/fuentes/sisclin/tablas/sc0011/exportar', ['formato' => 'csv'])
+    ->throw();
+```
+
+En Python, sin la librería nativa:
+
+```python
+import pyarrow as pa, requests
+r = requests.get(url + "/fuentes/sisclin/tablas/sc0011/exportar",
+                 params={"formato": "arrow"}, headers={"Authorization": f"Bearer {token}"},
+                 stream=True)
+tabla = pa.ipc.open_stream(r.raw).read_all()
+```
+
 ## Instalación en Windows
 
 El binario `madriguera-servidor.exe` no necesita nada más. Para que arranque
@@ -285,5 +337,4 @@ Pendiente: servicio nativo de Windows y registro en el Visor de eventos.
 
 - Protocolo PostgreSQL (consultas SQL desde psql, DBeaver o la conexión
   `pgsql` de Laravel).
-- Exportaciones grandes en streaming (JSONL, Arrow IPC).
 - Servicio nativo de Windows.

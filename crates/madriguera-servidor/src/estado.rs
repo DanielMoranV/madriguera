@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use madriguera::{Configuracion, Tabla};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::SeccionServidor;
 use crate::error::ErrorApi;
@@ -20,7 +20,7 @@ pub struct Estado {
     pub servidor: SeccionServidor,
     /// Clave: (fuente, nombre de tabla en minúsculas).
     tablas: Mutex<HashMap<(String, String), Abierta>>,
-    permisos: Semaphore,
+    permisos: Arc<Semaphore>,
 }
 
 /// Nombre de tabla aceptable en una URL: sin separadores de carpeta.
@@ -33,7 +33,7 @@ fn nombre_valido(nombre: &str) -> bool {
 
 impl Estado {
     pub fn nuevo(fuentes: Configuracion, servidor: SeccionServidor) -> Arc<Self> {
-        let permisos = Semaphore::new(servidor.max_concurrentes);
+        let permisos = Arc::new(Semaphore::new(servidor.max_concurrentes));
         Arc::new(Self {
             fuentes,
             servidor,
@@ -72,6 +72,32 @@ impl Estado {
         })
         .await
         .map_err(|e| ErrorApi::interno(format!("la consulta terminó de forma anómala: {e}")))?
+    }
+
+    /// Tabla abierta y un permiso de consulta que dura lo que dure quien
+    /// lo guarde (una exportación que sigue tras responder las cabeceras).
+    pub async fn tabla_con_permiso(
+        self: &Arc<Self>,
+        fuente: &str,
+        tabla: &str,
+    ) -> Result<(Arc<Tabla>, OwnedSemaphorePermit), ErrorApi> {
+        if !nombre_valido(tabla) {
+            return Err(ErrorApi::peticion(format!(
+                "nombre de tabla no válido: {tabla:?}"
+            )));
+        }
+        let permiso = Arc::clone(&self.permisos)
+            .acquire_owned()
+            .await
+            .map_err(|_| ErrorApi::interno("el servidor se está cerrando"))?;
+        let estado = Arc::clone(self);
+        let (fuente, tabla) = (fuente.to_string(), tabla.to_string());
+        let t = tokio::task::spawn_blocking(move || estado.tabla(&fuente, &tabla))
+            .await
+            .map_err(|e| {
+                ErrorApi::interno(format!("la consulta terminó de forma anómala: {e}"))
+            })??;
+        Ok((t, permiso))
     }
 
     /// Ejecuta en el hilo de bloqueo algo que no necesita una tabla

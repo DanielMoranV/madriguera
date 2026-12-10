@@ -7,6 +7,7 @@ mod api;
 pub mod config;
 pub mod error;
 pub mod estado;
+mod exportar;
 mod vista;
 
 use std::sync::Arc;

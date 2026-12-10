@@ -126,11 +126,11 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      DataFusion (SQL con filtros que usen los índices).
 4. **Servidor LAN.**
    - *Hecho:* HTTP/JSON de solo lectura (`madriguera-servidor`): tokens por
-     cliente con permisos por fuente y campos ocultos por tabla, TLS, búsquedas simples y múltiples,
+     cliente con permisos por fuente y campos ocultos por tabla, TLS,
+     exportación en streaming (JSONL, CSV, Arrow IPC), búsquedas simples y múltiples,
      paginación, caché de tablas con cierre por inactividad y límite de
      consultas concurrentes. Ver [SERVIDOR.md](SERVIDOR.md).
-   - *Pendiente:* protocolo PostgreSQL, exportaciones en streaming,
-     servicio nativo de Windows.
+   - *Pendiente:* protocolo PostgreSQL, servicio nativo de Windows.
 5. **Escritura en carpeta de pruebas, sin concurrencia.** Alta, cambio y baja
    lógica manteniendo CDX y FPT; validada abriendo las tablas en VFP.
 6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP,

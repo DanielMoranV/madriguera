@@ -21,7 +21,7 @@ use crate::error::ErrorApi;
 use crate::estado::Estado;
 use crate::vista::Vista;
 
-type Res<T> = Result<T, ErrorApi>;
+pub(crate) type Res<T> = Result<T, ErrorApi>;
 
 /// Router completo de la API.
 pub fn app(estado: Arc<Estado>) -> Router {
@@ -40,6 +40,10 @@ pub fn app(estado: Arc<Estado>) -> Router {
         )
         .route("/fuentes/{fuente}/tablas/{tabla}/indices", get(indices))
         .route("/fuentes/{fuente}/tablas/{tabla}/validar", get(validar))
+        .route(
+            "/fuentes/{fuente}/tablas/{tabla}/exportar",
+            get(crate::exportar::exportar),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&estado),
             autenticar,
@@ -123,7 +127,7 @@ async fn registrar(req: Request, next: Next) -> Response {
     r
 }
 
-fn permitir(estado: &Estado, cliente: &Cliente, fuente: &str) -> Res<()> {
+pub(crate) fn permitir(estado: &Estado, cliente: &Cliente, fuente: &str) -> Res<()> {
     if estado.fuentes.fuente(fuente).is_err() {
         return Err(ErrorApi::nuevo(
             StatusCode::NOT_FOUND,
@@ -144,13 +148,13 @@ fn permitir(estado: &Estado, cliente: &Cliente, fuente: &str) -> Res<()> {
     Ok(())
 }
 
-type Cli = Extension<Arc<Cliente>>;
+pub(crate) type Cli = Extension<Arc<Cliente>>;
 
 // ------------------------------------------------------------- utilidades
 
 /// Booleano de la query string: `true`/`false`, y también `1`/`0` (lo que
 /// envía PHP con `http_build_query`) y `si`/`no`.
-fn booleano<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+pub(crate) fn booleano<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     let t = String::deserialize(d)?;
     match t.to_ascii_lowercase().as_str() {
         "true" | "1" | "si" | "sí" => Ok(true),
@@ -164,7 +168,7 @@ fn booleano<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
 /// Campos elegidos (`?campos=A,B`), como índices de `Esquema::campos()`.
 /// Sin `campos`, todos los visibles (`None` si no hay ninguno oculto). Un
 /// campo oculto se trata como inexistente.
-fn seleccion(t: &Tabla, v: &Vista, campos: Option<&str>) -> Res<Option<Vec<usize>>> {
+pub(crate) fn seleccion(t: &Tabla, v: &Vista, campos: Option<&str>) -> Res<Option<Vec<usize>>> {
     let Some(campos) = campos.filter(|c| !c.trim().is_empty()) else {
         return Ok(v.restringida().then(|| v.visibles()));
     };
@@ -183,7 +187,7 @@ fn seleccion(t: &Tabla, v: &Vista, campos: Option<&str>) -> Res<Option<Vec<usize
         .map(Some)
 }
 
-fn registro_json(t: &Tabla, r: &Registro, sel: Option<&[usize]>) -> Value {
+pub(crate) fn registro_json(t: &Tabla, r: &Registro, sel: Option<&[usize]>) -> Value {
     let mut m = Map::new();
     m.insert("_recno".into(), r.numero.into());
     m.insert("_deleted".into(), r.borrado.into());

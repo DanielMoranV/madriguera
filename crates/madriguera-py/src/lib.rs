@@ -21,7 +21,7 @@ use pyo3::exceptions::{PyException, PyFileNotFoundError, PyIndexError, PyValueEr
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
-use crate::arrow::{LectorArrow, OpcionesArrow};
+use crate::arrow::LectorArrow;
 use crate::valores::{registro_a_dict, valor_desde_py, Invalido};
 
 create_exception!(
@@ -549,7 +549,7 @@ impl PyTabla {
         lote: usize,
     ) -> PyResult<LectorArrow> {
         let t = self.t()?;
-        let op = OpcionesArrow::nuevas(&t, columnas, numericos, invalidos, lote)?;
+        let op = arrow::opciones(&t, columnas, numericos, invalidos, lote)?;
         Ok(LectorArrow::secuencial(
             t,
             op,
@@ -952,7 +952,7 @@ impl PyBusqueda {
         invalidos: &str,
         lote: usize,
     ) -> PyResult<LectorArrow> {
-        let op = OpcionesArrow::nuevas(&self.tabla, columnas, numericos, invalidos, lote)?;
+        let op = arrow::opciones(&self.tabla, columnas, numericos, invalidos, lote)?;
         Ok(LectorArrow::de_registros(
             Arc::clone(&self.tabla),
             op,

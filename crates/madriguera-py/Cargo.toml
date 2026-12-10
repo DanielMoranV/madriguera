@@ -16,7 +16,7 @@ test = false
 doctest = false
 
 [dependencies]
-madriguera = { path = "../madriguera" }
+madriguera = { path = "../madriguera", features = ["arrow"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py39", "chrono", "rust_decimal"] }
 arrow-array = { version = "60.2", features = ["ffi"] }
 arrow-schema = { version = "60.2", features = ["ffi"] }

@@ -143,6 +143,24 @@ impl Prueba {
         (estado, valor)
     }
 
+    /// Respuesta sin interpretar: estado, tipo de contenido y bytes.
+    async fn crudo(&self, ruta: &str, token: &str) -> (StatusCode, String, Vec<u8>) {
+        let req = Request::builder()
+            .uri(ruta)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let r = app(Arc::clone(&self.estado)).oneshot(req).await.unwrap();
+        let estado = r.status();
+        let tipo = r
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let bytes = r.into_body().collect().await.unwrap().to_bytes();
+        (estado, tipo, bytes.to_vec())
+    }
+
     async fn get(&self, ruta: &str) -> (StatusCode, Value) {
         self.pedir("GET", ruta, Some(TOKEN), None).await
     }
@@ -575,4 +593,105 @@ async fn solo_campos_permitidos() {
         .pedir("GET", &format!("{T}/indices"), Some(TOKEN_AUD), None)
         .await;
     assert_eq!(v["indices"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn exportaciones() {
+    // Sin el tope de registros por respuesta.
+    let p = preparar("max_registros = 10");
+
+    let (e, tipo, b) = p.crudo(&format!("{T}/exportar"), TOKEN).await;
+    assert_eq!(e, StatusCode::OK);
+    assert_eq!(tipo, "application/x-ndjson");
+    let lineas: Vec<Value> = String::from_utf8(b)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lineas.len(), 60);
+    assert_eq!(lineas[2]["NOMBRE"], "beatriz");
+    assert_eq!(lineas[6]["_deleted"], true);
+
+    let (_, _, b) = p
+        .crudo(
+            &format!("{T}/exportar?formato=jsonl&desde=5&limite=4&sin_borrados=1&campos=nombre"),
+            TOKEN,
+        )
+        .await;
+    let recnos: Vec<u64> = String::from_utf8(b)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["_recno"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(recnos, [5, 6, 8, 9]);
+
+    let (e, tipo, b) = p.crudo(&format!("{T}/exportar?formato=csv"), TOKEN).await;
+    assert_eq!(e, StatusCode::OK);
+    assert!(tipo.starts_with("text/csv"));
+    let texto = String::from_utf8(b).unwrap();
+    let filas: Vec<&str> = texto.split("\r\n").collect();
+    assert_eq!(filas[0], "_recno,_deleted,NUM_DOC,IMPORTE,NOMBRE");
+    assert_eq!(filas[1], "1,false,0000001000,-30,ana");
+    assert_eq!(
+        filas.len(),
+        62,
+        "cabecera, 60 filas y la cadena vacía final"
+    );
+
+    let (e, tipo, b) = p.crudo(&format!("{T}/exportar?formato=arrow"), TOKEN).await;
+    assert_eq!(e, StatusCode::OK);
+    assert_eq!(tipo, "application/vnd.apache.arrow.stream");
+    let lector = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(b), None).unwrap();
+    let nombres: Vec<String> = lector
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    assert_eq!(
+        nombres,
+        ["_recno", "_deleted", "NUM_DOC", "IMPORTE", "NOMBRE"]
+    );
+    let filas: usize = lector.map(|l| l.unwrap().num_rows()).sum();
+    assert_eq!(filas, 60);
+
+    let (e, v) = p.get(&format!("{T}/exportar?formato=xml")).await;
+    assert_eq!(
+        (e, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("peticion_invalida"))
+    );
+    let (e, _) = p.get("/fuentes/clinica/tablas/nada/exportar").await;
+    assert_eq!(e, StatusCode::NOT_FOUND);
+    let (e, _) = p
+        .pedir("GET", &format!("{T}/exportar"), Some(TOKEN_LAB), None)
+        .await;
+    assert_eq!(e, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn exportacion_sin_campos_ocultos() {
+    let p = preparar_con(
+        "",
+        "[[servidor.clientes.restricciones]]\ntabla = \"clinica.docs\"\nocultar = [\"NOMBRE\"]",
+    );
+    let (_, _, b) = p
+        .crudo(&format!("{T}/exportar?formato=csv&limite=1"), TOKEN_AUD)
+        .await;
+    assert_eq!(
+        String::from_utf8(b).unwrap(),
+        "_recno,_deleted,NUM_DOC,IMPORTE\r\n1,false,0000001000,-30\r\n"
+    );
+    let (_, _, b) = p
+        .crudo(&format!("{T}/exportar?formato=arrow"), TOKEN_AUD)
+        .await;
+    let lector = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(b), None).unwrap();
+    assert_eq!(lector.schema().fields().len(), 4);
+    let (e, _, _) = p
+        .crudo(&format!("{T}/exportar?campos=NOMBRE"), TOKEN_AUD)
+        .await;
+    assert_eq!(e, StatusCode::BAD_REQUEST);
 }
