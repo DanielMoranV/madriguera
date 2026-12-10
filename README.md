@@ -21,7 +21,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | CDX | tags, búsqueda exacta, por prefijo y por rango, verificada contra los datos |
 | CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice` |
 | Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas |
-| Servidor | `madriguera-servidor`: API JSON de solo lectura con tokens y TLS, para Laravel u otros lenguajes — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
+| Servidor | `madriguera-servidor`: API JSON de solo lectura con tokens, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
 | DBC, SQL | pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
 
 Las decisiones de diseño salen de un sistema real en producción; están en

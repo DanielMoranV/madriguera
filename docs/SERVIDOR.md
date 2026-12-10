@@ -55,6 +55,7 @@ Los clientes ya no necesitan acceso a la carpeta.
 | `max_registros` | `10000` | Máximo de registros por respuesta. |
 | `max_valores` | `1000` | Máximo de valores en una búsqueda múltiple. |
 | `sin_autenticacion` | `false` | Solo se acepta escuchando en `127.0.0.1`. |
+| `registro` | stderr | Archivo de registro (relativo a la configuración). Se rota a los 10 MiB dejando `<archivo>.1`. Como servicio de Windows, por omisión `madriguera-servidor.log` junto a la configuración. |
 
 ## Seguridad
 
@@ -66,8 +67,8 @@ Los clientes ya no necesitan acceso a la carpeta.
   `comprobar` y el arranque avisan si se escucha en la red sin TLS.
 - **Solo lectura**: no hay ninguna ruta que escriba, aunque la fuente tenga
   `modo = "escritura"`.
-- **Registro**: una línea por petición en stderr con cliente, ruta, código y
-  tiempo. No se registran los parámetros de búsqueda, porque pueden contener
+- **Registro**: una línea por petición (en stderr o en el archivo de
+  `registro`) con cliente, ruta, código y tiempo. No se registran los parámetros de búsqueda, porque pueden contener
   documentos o nombres.
 - Las respuestas no incluyen rutas de archivos del servidor (salvo en
   mensajes de error, pensados para el desarrollador del cliente).
@@ -323,18 +324,68 @@ tabla = pa.ipc.open_stream(r.raw).read_all()
 
 ## Instalación en Windows
 
-El binario `madriguera-servidor.exe` no necesita nada más. Para que arranque
-con el equipo:
+El binario `madriguera-servidor.exe` no necesita nada más. Como servicio
+nativo, desde una consola **como administrador**:
 
-- **Programador de tareas**: tarea «Al iniciar el sistema», con una cuenta que
-  tenga acceso de lectura a la carpeta de datos, ejecutando
-  `madriguera-servidor.exe -c C:\madriguera\madriguera.toml`.
-- O un envoltorio de servicios (NSSM, WinSW) con el mismo comando.
+```bat
+madriguera-servidor.exe -c C:\madriguera\madriguera.toml comprobar
+madriguera-servidor.exe -c C:\madriguera\madriguera.toml servicio instalar
+sc start Madriguera
+```
 
-Pendiente: servicio nativo de Windows y registro en el Visor de eventos.
+- Arranca con el equipo, después del cliente de red de Windows
+  (`LanmanWorkstation`), y se reinicia solo si falla (a los 10 s, 30 s y
+  60 s): por ejemplo, si al arrancar la carpeta compartida aún no responde.
+- Guarda la ruta absoluta de la configuración; el `.exe` debe quedarse donde
+  estaba al instalarlo. Si se mueve, desinstalar e instalar de nuevo.
+- Sin `registro` en la configuración, escribe en
+  `madriguera-servidor.log` junto a ella. Los errores de arranque (una
+  configuración mal escrita) también van ahí.
+- Al detenerlo (`sc stop Madriguera` o desde `services.msc`) termina las
+  peticiones en curso, con un máximo de 10 s.
+- `servicio desinstalar` lo detiene y lo elimina. Con `--nombre` se pueden
+  tener varios (por ejemplo, uno por configuración).
+
+**Cuenta del servicio.** Se instala con `LocalSystem`, que basta si los datos
+están en un disco del propio equipo. Para una carpeta compartida de **otro**
+equipo:
+
+- Las unidades mapeadas (`Z:`) no existen para un servicio: usar rutas UNC
+  (`\\servidor\datos\sisclin`) en `madriguera.toml`.
+- `LocalSystem` entra en la red como la cuenta del equipo (`DOMINIO\EQUIPO$`),
+  que normalmente no tiene permisos en la carpeta. Lo habitual es una cuenta
+  de servicio con permiso de lectura: en `services.msc` → Madriguera →
+  Propiedades → Iniciar sesión → «Esta cuenta», o
+  `sc config Madriguera obj= DOMINIO\cuenta password= …`.
+
+Sin el servicio, también sirve el Programador de tareas («Al iniciar el
+sistema», con el mismo comando y `servir`).
+
+## Instalación en Linux
+
+Una unidad de systemd, `/etc/systemd/system/madriguera.service`:
+
+```ini
+[Unit]
+Description=Madriguera (servidor HTTP/JSON)
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+User=madriguera
+ExecStart=/usr/local/bin/madriguera-servidor -c /etc/madriguera/madriguera.toml
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`remote-fs.target` espera a los montajes CIFS de `/etc/fstab`. Sin
+`registro`, los mensajes van al diario (`journalctl -u madriguera`). Detener
+el servicio envía la señal de cierre y termina las peticiones en curso.
 
 ## Pendiente
 
 - Protocolo PostgreSQL (consultas SQL desde psql, DBeaver o la conexión
   `pgsql` de Laravel).
-- Servicio nativo de Windows.

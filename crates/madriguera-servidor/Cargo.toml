@@ -26,6 +26,9 @@ getrandom = "0.4"
 chrono = "0.4.45"
 rust_decimal = "1.43.0"
 
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

@@ -107,7 +107,7 @@ async fn autenticar(State(estado): State<Arc<Estado>>, mut req: Request, next: N
     r
 }
 
-/// Una línea por petición en stderr. No se registran los parámetros de la
+/// Una línea por petición en el registro. No se registran los parámetros de la
 /// consulta: pueden contener datos personales (documentos, nombres).
 async fn registrar(req: Request, next: Next) -> Response {
     let inicio = Instant::now();
@@ -118,12 +118,11 @@ async fn registrar(req: Request, next: Next) -> Response {
         .extensions()
         .get::<NombreCliente>()
         .map_or("-", |n| n.0.as_str());
-    eprintln!(
-        "{} {cliente} {metodo} {ruta} {} {:.1?}",
-        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S"),
+    crate::bitacora::escribir(format_args!(
+        "{cliente} {metodo} {ruta} {} {:.1?}",
         r.status().as_u16(),
         inicio.elapsed()
-    );
+    ));
     r
 }
 

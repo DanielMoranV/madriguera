@@ -1,5 +1,6 @@
 //! `madriguera-servidor`: API HTTP/JSON de solo lectura para la red local.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -7,7 +8,10 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use madriguera::Configuracion;
 use madriguera_servidor::config::{sha256_hex, token_nuevo, SeccionServidor};
-use madriguera_servidor::{app, cerrar_inactivas_periodicamente, Estado};
+use madriguera_servidor::{app, bitacora, cerrar_inactivas_periodicamente, Estado};
+
+#[cfg(windows)]
+mod servicio;
 
 /// Servidor HTTP/JSON de Madriguera (solo lectura).
 ///
@@ -40,16 +44,44 @@ enum Comando {
         #[arg(long, default_value = "*")]
         fuentes: String,
     },
+    /// Servicio nativo de Windows (ejecutar como administrador).
+    Servicio {
+        #[command(subcommand)]
+        accion: AccionServicio,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccionServicio {
+    /// Registra el servicio con arranque automático y la configuración
+    /// indicada con -c (o MADRIGUERA_CONFIG, o ./madriguera.toml).
+    Instalar {
+        #[arg(long, default_value = "Madriguera")]
+        nombre: String,
+    },
+    /// Detiene y elimina el servicio.
+    Desinstalar {
+        #[arg(long, default_value = "Madriguera")]
+        nombre: String,
+    },
+    /// Lo usa Windows al arrancar el servicio; no ejecutar a mano.
+    #[command(hide = true)]
+    Ejecutar {
+        #[arg(long, default_value = "Madriguera")]
+        nombre: String,
+    },
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let config = cli.config.as_deref();
     let resultado = match cli.comando.unwrap_or(Comando::Servir) {
         Comando::Token { nombre, fuentes } => token(&nombre, &fuentes),
-        Comando::Comprobar => cargar(cli.config.as_deref()).map(|(r, f, s)| comprobar(&r, &f, &s)),
-        Comando::Servir => cargar(cli.config.as_deref()).and_then(|(r, f, s)| servir(&r, f, s)),
+        Comando::Comprobar => cargar(config).map(|(r, f, s)| comprobar(&r, &f, &s)),
+        Comando::Servir => arrancar(config, axum_server::Handle::new(), false),
+        Comando::Servicio { accion } => servicio(config, accion),
     };
     match resultado {
         Ok(()) => ExitCode::SUCCESS,
@@ -110,6 +142,12 @@ fn comprobar(ruta: &Path, fuentes: &Configuracion, s: &SeccionServidor) {
             .map_or("no".to_string(), |t| t.certificado.display().to_string())
     );
     println!(
+        "registro       {}",
+        s.registro
+            .as_ref()
+            .map_or("stderr".to_string(), |r| r.display().to_string())
+    );
+    println!(
         "límites        {} consultas a la vez, {} registros por respuesta, cierre de tablas tras {} s",
         s.max_concurrentes, s.max_registros, s.cerrar_inactivas_segundos
     );
@@ -143,30 +181,122 @@ fn avisos(s: &SeccionServidor) -> Vec<String> {
     v
 }
 
-fn servir(ruta: &Path, fuentes: Configuracion, servidor: SeccionServidor) -> Res<()> {
+#[cfg(windows)]
+fn servicio(config: Option<&Path>, accion: AccionServicio) -> Res<()> {
+    match accion {
+        AccionServicio::Instalar { nombre } => {
+            // Se comprueba antes de registrar, y se guarda la ruta absoluta:
+            // el servicio arranca en C:\Windows\System32.
+            let (ruta, _, s) = cargar(config)?;
+            let ruta = std::path::absolute(&ruta)?;
+            servicio::instalar(&nombre, &ruta)?;
+            println!("servicio {nombre} instalado (arranque automático)");
+            println!("configuración  {}", ruta.display());
+            println!(
+                "registro       {}",
+                s.registro
+                    .unwrap_or_else(|| registro_por_omision(&ruta))
+                    .display()
+            );
+            println!("cuenta         LocalSystem; para carpetas compartidas, ver docs/SERVIDOR.md");
+            println!("iniciar con:   sc start {nombre}");
+            Ok(())
+        }
+        AccionServicio::Desinstalar { nombre } => {
+            servicio::desinstalar(&nombre)?;
+            println!("servicio {nombre} eliminado");
+            Ok(())
+        }
+        AccionServicio::Ejecutar { nombre } => {
+            let ruta = ruta_config(config)?;
+            servicio::ejecutar(&nombre, &ruta)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn servicio(_config: Option<&Path>, _accion: AccionServicio) -> Res<()> {
+    Err(
+        "el servicio nativo es solo para Windows; en Linux, usar una unidad de systemd \
+         (ver docs/SERVIDOR.md)"
+            .into(),
+    )
+}
+
+fn registro_por_omision(config: &Path) -> PathBuf {
+    config
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("madriguera-servidor.log")
+}
+
+/// Carga la configuración, abre el registro y sirve hasta que `handle`
+/// pida el cierre. En consola, Ctrl+C lo pide; como servicio, Windows.
+fn arrancar(
+    config: Option<&Path>,
+    handle: axum_server::Handle<SocketAddr>,
+    como_servicio: bool,
+) -> Res<()> {
+    let (ruta, fuentes, servidor) = match cargar(config) {
+        Ok(c) => c,
+        Err(e) => {
+            // Como servicio no hay consola: se deja constancia junto a la
+            // configuración.
+            if let (true, Ok(r)) = (como_servicio, ruta_config(config)) {
+                if bitacora::a_archivo(&registro_por_omision(&r)).is_ok() {
+                    bitacora::escribir(format_args!("error: {e}"));
+                }
+            }
+            return Err(e);
+        }
+    };
+    let registro = servidor
+        .registro
+        .clone()
+        .or_else(|| como_servicio.then(|| registro_por_omision(&ruta)));
+    if let Some(r) = &registro {
+        bitacora::a_archivo(r)?;
+    }
+    let resultado = servir(&ruta, fuentes, servidor, handle, !como_servicio);
+    if let Err(e) = &resultado {
+        if registro.is_some() {
+            bitacora::escribir(format_args!("error: {e}"));
+        }
+    }
+    resultado
+}
+
+fn servir(
+    ruta: &Path,
+    fuentes: Configuracion,
+    servidor: SeccionServidor,
+    handle: axum_server::Handle<SocketAddr>,
+    ctrl_c: bool,
+) -> Res<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let direccion = servidor.escuchar;
         let tls = servidor.tls.clone();
         for a in avisos(&servidor) {
-            eprintln!("aviso: {a}");
+            bitacora::escribir(format_args!("aviso: {a}"));
         }
         let estado = Estado::nuevo(fuentes, servidor);
         tokio::spawn(cerrar_inactivas_periodicamente(estado.clone()));
         let rutas = app(estado);
-        let handle = axum_server::Handle::new();
-        let h = handle.clone();
-        tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            eprintln!("cerrando…");
-            h.graceful_shutdown(Some(Duration::from_secs(10)));
-        });
-        eprintln!(
+        if ctrl_c {
+            let h = handle.clone();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                bitacora::escribir("cerrando…");
+                h.graceful_shutdown(Some(Duration::from_secs(10)));
+            });
+        }
+        bitacora::escribir(format_args!(
             "madriguera-servidor {} escuchando en {}://{direccion} (configuración {})",
             env!("CARGO_PKG_VERSION"),
             if tls.is_some() { "https" } else { "http" },
             ruta.display()
-        );
+        ));
         match tls {
             Some(t) => {
                 let cfg =
@@ -185,6 +315,7 @@ fn servir(ruta: &Path, fuentes: Configuracion, servidor: SeccionServidor) -> Res
                     .await?;
             }
         }
+        bitacora::escribir("detenido");
         Ok(())
     })
 }

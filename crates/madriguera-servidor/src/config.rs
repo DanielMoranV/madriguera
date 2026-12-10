@@ -49,6 +49,9 @@ pub struct SeccionServidor {
     #[serde(default = "valores_por_omision")]
     pub max_valores: usize,
     pub tls: Option<Tls>,
+    /// Archivo de registro. Sin él, stderr (como servicio de Windows,
+    /// `madriguera-servidor.log` junto a la configuración).
+    pub registro: Option<PathBuf>,
     /// Solo se acepta si `escuchar` es una dirección de este equipo.
     #[serde(default)]
     pub sin_autenticacion: bool,
@@ -129,6 +132,7 @@ impl Default for SeccionServidor {
             max_registros: registros_por_omision(),
             max_valores: valores_por_omision(),
             tls: None,
+            registro: None,
             sin_autenticacion: false,
             clientes: Vec::new(),
         }
@@ -167,11 +171,13 @@ impl SeccionServidor {
         let archivo: Archivo =
             toml::from_str(texto).map_err(|e| format!("sección [servidor]: {e}"))?;
         let mut s = archivo.servidor.unwrap_or_default();
+        let mut rutas: Vec<&mut PathBuf> = s.registro.iter_mut().collect();
         if let Some(tls) = &mut s.tls {
-            for r in [&mut tls.certificado, &mut tls.clave] {
-                if r.is_relative() {
-                    *r = base.join(&*r);
-                }
+            rutas.extend([&mut tls.certificado, &mut tls.clave]);
+        }
+        for r in rutas {
+            if r.is_relative() {
+                *r = base.join(&*r);
             }
         }
         s.validar(fuentes)?;

@@ -24,6 +24,7 @@ codepage = "cp1252"
 escuchar = "0.0.0.0:8443"
 tls = { certificado = "servidor.crt", clave = "servidor.key" }
 cerrar_inactivas_segundos = 30    # cerrar archivos sin uso (FoxPro necesita exclusiva para PACK/REINDEX)
+# registro = "madriguera-servidor.log"   # sin esto, stderr (como servicio de Windows, este archivo)
 
 # Un bloque por cliente. Generar con: madriguera-servidor token --nombre laravel --fuentes ventas
 [[servidor.clientes]]

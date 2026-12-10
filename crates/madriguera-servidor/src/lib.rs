@@ -4,6 +4,7 @@
 //! fuentes que tiene permitidas. Ver `docs/SERVIDOR.md`.
 
 mod api;
+pub mod bitacora;
 pub mod config;
 pub mod error;
 pub mod estado;

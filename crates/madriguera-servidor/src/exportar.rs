@@ -133,10 +133,9 @@ pub(crate) async fn exportar(
         };
         if let Err(e) = r {
             if e.kind() != io::ErrorKind::BrokenPipe {
-                eprintln!(
-                    "{} exportación de {etiqueta} interrumpida: {e}",
-                    chrono::Local::now().format("%Y-%m-%dT%H:%M:%S"),
-                );
+                crate::bitacora::escribir(format_args!(
+                    "exportación de {etiqueta} interrumpida: {e}"
+                ));
                 let _ = tx.blocking_send(Err(e));
             }
         }
