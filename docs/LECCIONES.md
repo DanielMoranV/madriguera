@@ -278,12 +278,69 @@ reales la mitad de los valores `T` terminan en 999. La fórmula
   FPT distinto solo en esos restos (44 bytes), porque Madriguera rellenaba con
   ceros. Corregido, el FPT también es idéntico.
 
+### 20g. Cómo mantiene VFP un CDX al cambiar una clave
+
+- **Experimento (`docs/vfp/5c_experimento.prg`):** 200 `REPLACE` sobre un tag
+  de claves de 100 bytes casi sin prefijo común (cinco por hoja, cuatro por
+  nodo interior) y una copia del CDX tras cada uno. De ahí salieron las reglas
+  de `cdx/escritura.rs`, que reproduce las 200 copias.
+- **Lo esencial:** primero se borra la clave vieja y luego se inserta la
+  nueva. Una hoja llena reparte claves con su hermana derecha por el corte de
+  **bytes** más parecido (no por número de claves); si no caben en dos, se
+  parte. Sin hermana derecha, la izquierda se llena todo lo posible. Los
+  interiores se reparten a partes iguales, o en tres si no caben en dos. Las
+  páginas nuevas van al final del archivo; las que se vacían salen del árbol
+  pero no se reutilizan ni entran en ninguna lista libre.
+- **Una hoja se reescribe sobre sí misma:** lo que estaba libre y sigue libre
+  conserva sus bytes; lo que se deja de usar queda a 0.
+- **Segundo experimento (`docs/vfp/5c_interiores.prg`)**, 300 inserciones en
+  tres tags con claves de 60, 100 y 160 bytes, para los nodos interiores. Y
+  una prueba diferencial (`docs/vfp/5c_diferencial.prg`, 302 operaciones en
+  seis tags). Añadieron:
+  - Al partir la raíz o un interior sin hermana derecha, la izquierda se
+    queda con las entradas que caben en **488 bytes** (el espacio de una
+    hoja), no en 500: con claves de 40, 9 de 10. Por eso hizo falta una clave
+    de 40 para verlo; con 60, 100 y 160 da lo mismo.
+  - Partido en tres, el nodo nuevo de en medio se queda con lo que sobra
+    (5 → 2/1/2).
+  - Los tags se actualizan en **orden de creación** (posición de su cabecera),
+    no por nombre: decide qué páginas nuevas recibe cada uno.
+  - Los hijos de una raíz partida y los interiores nuevos copian el atributo
+    de la raíz o de su hermano sin el bit de raíz (5 → 4, 1 → 0).
+  - El bit 0x04 de una hoja se enciende si le quedan menos de 8 bits de
+    registro, o menos de los que necesitaba en memoria antes de partirse (sus
+    claves más la nueva); se apaga si los bits crecen; si no, se conserva.
+    VFP no lo usa al leer, pero sale en los bytes.
+- **Restos de memoria:** tras la última entrada de un nodo interior, VFP deja
+  lo que hubiera en su búfer (punteros, cabeceras de otras páginas). No se
+  puede reproducir, así que las comparaciones ignoran esa cola; Madriguera la
+  deja a 0.
+- **Salvaguarda:** antes de escribir nada, el motor busca en cada tag la clave
+  *vieja* que calcula para el registro. Si no está, o el motor no calcula la
+  clave como VFP o el índice está desactualizado, y se rechaza el cambio.
+  Simulando 17.200 cambios en 11 tablas de pruebas, eso destapó la lección
+  20h.
+- **Hojas anchas:** en tablas de millones de registros las entradas de hoja
+  ocupan 5 bytes (28 bits de registro). La regla del ancho mínimo sigue
+  valiendo.
+
+### 20h. La clave de un campo entero no es un double
+
+- **Qué pasó:** los tags sobre campos `I` (ID_TUR y NRO_TUR de sc1001) fallaban
+  enteros en `validar-indice`. Su clave mide 4 bytes, no 8: VFP guarda el
+  `i32` con el bit de signo invertido, en big-endian (1 → `80 00 00 01`). El
+  motor calculaba el double y lo cortaba a 4 bytes.
+- **Aplicado:** un tag numérico con clave de 4 bytes se codifica así, al leer y
+  al escribir. Las búsquedas por esos tags, que antes no encontraban nada por
+  índice, ahora sí.
+
 ### 20. Lo que falta comprobar
 
 - Que los rangos que bloquea el escritor sean **los mismos** que bloquea
   FoxPro. Si no lo son, los bloqueos no se excluyen entre sí.
 - Escribir mientras FoxPro tiene la tabla abierta.
 - El formato de `V`/`Q` (no hay campos de esos tipos en las tablas reales).
+- Tags `FOR`, `UNIQUE` y descendentes al escribir: siguen bloqueados.
 
 ## Operación
 

@@ -259,6 +259,15 @@ impl Expresion {
 pub fn clave_de_valor(v: &V, longitud: usize) -> Result<Vec<u8>, String> {
     let mut k = match v {
         V::C(b) => b.clone(),
+        // Un tag numérico con clave de 4 bytes es de un campo entero (I): VFP
+        // guarda el i32 con el bit de signo invertido, en big-endian.
+        V::N(d) if longitud == 4 => {
+            let i = d
+                .to_i32()
+                .filter(|i| Decimal::from(*i) == *d)
+                .ok_or("clave entera fuera de rango o con decimales")?;
+            ((i as u32) ^ 0x8000_0000).to_be_bytes().to_vec()
+        }
         V::N(d) => clave::doble_ordenable(d.to_f64().ok_or("número fuera de rango")?).to_vec(),
         V::D(f) => clave::clave_fecha(*f).to_vec(),
         V::T(f) => clave::clave_fecha_hora(*f).to_vec(),
@@ -1452,6 +1461,16 @@ mod pruebas {
         }
         // Abreviatura ambigua: "S" no basta.
         assert!(eval("S(NOMBRE,1,1)", &r).is_err());
+    }
+
+    #[test]
+    fn claves_de_enteros_como_vfp() {
+        // Claves reales de un tag sobre un campo I (sc1001.NRO_TUR).
+        let n = |x: i64| V::N(Decimal::from(x));
+        assert_eq!(clave_de_valor(&n(1), 4).unwrap(), [0x80, 0, 0, 0x01]);
+        assert_eq!(clave_de_valor(&n(0x51), 4).unwrap(), [0x80, 0, 0, 0x51]);
+        assert_eq!(clave_de_valor(&n(-1), 4).unwrap(), [0x7F, 0xFF, 0xFF, 0xFF]);
+        assert!(clave_de_valor(&V::N(Decimal::new(15, 1)), 4).is_err());
     }
 
     #[test]

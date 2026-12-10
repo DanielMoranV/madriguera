@@ -9,7 +9,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 
 ## Estado
 
-**Fase 5b: escritura de memos, en fuentes de pruebas, validada contra VFP 9.**
+**Fase 5c en curso: cambios de campos indexados, con el CDX mantenido como VFP 9 (validado); faltan las altas.**
 
 | | |
 |---|---|
@@ -23,7 +23,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas |
 | Servidor | `madriguera-servidor`: API JSON de solo lectura con tokens, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
 | SQL | protocolo PostgreSQL (DataFusion) en el servidor: psql, DBeaver, Laravel `pgsql`, pandas; filtros por índice |
-| Escritura (fases 5a y 5b) | solo en fuentes de pruebas: cambio de campos no indexados y de memos `M`, baja y recuperación lógica; simulación por omisión y auditoría. Altas y CDX, pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
+| Escritura (fases 5a a 5c) | solo en fuentes de pruebas: cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; simulación por omisión y auditoría. Altas, pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
 | DBC | lectura de triggers y reglas para proteger la escritura; relaciones y nombres largos pendientes |
 
 Las decisiones de diseño salen de un sistema real en producción; están en
@@ -122,10 +122,13 @@ binario, los bytes tal cual):
 `--donde` debe identificar exactamente un registro. `CAMPO=` deja el campo en
 blanco (en un memo, sin memo) y `CAMPO=NULL` lo pone a NULL. Cada escritura se
 añade a `madriguera-auditoria.jsonl` junto al archivo de configuración. Se
-rechazan, sin escribir nada, los campos que usa algún índice, los campos
-general y blob, y las tablas cuyo DBC tiene triggers o reglas que VFP
-ejecutaría. Los memos se escriben como VFP: en el sitio si caben en sus
-bloques, al final del FPT si no.
+rechazan, sin escribir nada, los campos de tags con `FOR`, `UNIQUE` o
+descendentes, los campos general y blob, y las tablas cuyo DBC tiene triggers
+o reglas que VFP ejecutaría. Los memos se escriben como VFP: en el sitio si
+caben en sus bloques, al final del FPT si no. Al cambiar un campo indexado se
+actualiza el CDX como lo haría VFP; si la clave actual del registro no está en
+el índice (índice desactualizado), o un tag candidato quedaría con claves
+repetidas, no se escribe nada.
 
 ### Como librería
 

@@ -1,5 +1,5 @@
-//! Escritura en fuentes de pruebas (fases 5a y 5b): cambios de campos no
-//! indexados y de memos, bajas y recuperaciones, y todo lo que se debe
+//! Escritura en fuentes de pruebas (fases 5a a 5c): cambios de campos, memos
+//! y claves de índice, bajas y recuperaciones, y todo lo que se debe
 //! rechazar.
 
 mod comun;
@@ -113,7 +113,7 @@ fn cambio_de_campos_libres() {
     let antes = std::fs::read(&ruta).unwrap();
     let mut w = e.abrir("docs");
     assert!(w.bloqueo_cambios().is_none());
-    assert!(w.campos_bloqueados().contains_key("NUM_DOC"));
+    assert!(w.campos_bloqueados().is_empty());
 
     let c = w
         .cambiar(
@@ -207,29 +207,181 @@ fn sin_permiso(r: Result<madriguera::Cambio, Error>) -> String {
     }
 }
 
-#[test]
-fn campo_indexado_se_rechaza() {
-    let e = Entorno::nuevo();
-    let mut nombre = TagDef::nuevo("NOMBRE", "UPPER(NOMBRE)+NUM_DOC", 16, b' ');
+fn tag_nombre() -> TagDef {
+    let mut t = TagDef::nuevo("NOMBRE", "UPPER(NOMBRE)+NUM_DOC", 16, b' ');
     for i in 1..=5u32 {
-        nombre = nombre.entrada(format!("ANA       D{i:05}").as_bytes(), i);
+        t = t.entrada(format!("ANA       D{i:05}").as_bytes(), i);
     }
-    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc(), nombre]);
+    t
+}
+
+fn claves(t: &Tabla, tag: &str) -> Vec<(Vec<u8>, u32)> {
+    let i = t.indice().unwrap().unwrap();
+    let mut v = Vec::new();
+    i.archivo()
+        .recorrer(&i.tag(tag).unwrap().tag, &mut |k, r| {
+            v.push((k.to_vec(), r));
+            Ok(madriguera::cdx::Control::Seguir)
+        })
+        .unwrap();
+    v
+}
+
+#[test]
+fn campo_indexado_actualiza_el_cdx() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc(), tag_nombre()]);
+    let cdx = e.carpeta().join("docs.cdx");
+    let antes = std::fs::read(&cdx).unwrap();
+    let mut w = e.abrir("docs");
+    assert!(w.campos_bloqueados().is_empty());
+
+    // Simular no toca nada.
+    let c = w
+        .cambiar(1, &[("NOMBRE", texto("zoe"))], None, Ejecucion::Simular)
+        .unwrap();
+    assert!(!c.escrito);
+    assert_eq!(std::fs::read(&cdx).unwrap(), antes);
+
+    w.cambiar(1, &[("NOMBRE", texto("zoe"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    w.cambiar(
+        4,
+        &[("IMPORTE", numero("1")), ("NUM_DOC", texto("A00009"))],
+        None,
+        Ejecucion::Aplicar,
+    )
+    .unwrap();
+    // El registro 3 está borrado: su clave se mantiene igual.
+    w.cambiar(3, &[("NOMBRE", texto("bea"))], None, Ejecucion::Aplicar)
+        .unwrap();
+
+    let t = Tabla::abrir(&ruta).unwrap();
+    assert!(indice_correcto(&t));
+    let doc: Vec<u32> = claves(&t, "NUM_DOC").iter().map(|e| e.1).collect();
+    assert_eq!(doc, [4, 1, 2, 3, 5]);
+    let nom: Vec<u32> = claves(&t, "NOMBRE").iter().map(|e| e.1).collect();
+    assert_eq!(nom, [4, 2, 5, 3, 1]);
+    assert_eq!(std::fs::metadata(&cdx).unwrap().len(), antes.len() as u64);
+}
+
+#[test]
+fn muchos_cambios_de_clave_con_divisiones() {
+    let e = Entorno::nuevo();
+    let n = 150u32;
+    let mut t = ConstructorDbf::vfp()
+        .campo("COD", b'C', 12, 0)
+        .campo("NOTA", b'C', 4, 0);
+    t.flags = TABLA_CDX;
+    let mut tag = TagDef::nuevo("COD", "COD", 12, b' ');
+    let clave = |x: u64| format!("{:03}K{:08}", x % 997, x % 7919);
+    for r in 1..=n {
+        let c = clave(u64::from(r) * 7919);
+        t = t.registro(b' ', &[c.as_bytes(), b"x"]);
+        tag = tag.entrada(c.as_bytes(), r);
+    }
+    let ruta = t.escribir(&e.carpeta(), "cods.dbf");
+    // Hojas de 3 claves: árbol de varios niveles.
+    ConstructorCdx::nuevo(3)
+        .tag(tag)
+        .escribir(&e.carpeta(), "cods.cdx");
+    let mut w = e.abrir("cods");
+    let mut semilla = 12345u64;
+    for paso in 1..=400 {
+        semilla = semilla * 16807 % 2_147_483_647;
+        let r = 1 + (semilla % u64::from(n)) as u32;
+        let nueva = if paso % 7 == 0 {
+            // Clave repetida, la de otro registro.
+            let otro = 1 + (semilla / 7 % u64::from(n)) as u32;
+            match &w.tabla().registro(otro).unwrap().valores[0] {
+                Valor::Texto(s) => s.clone(),
+                v => panic!("{v:?}"),
+            }
+        } else {
+            clave(semilla)
+        };
+        w.cambiar(r, &[("COD", texto(&nueva))], None, Ejecucion::Aplicar)
+            .unwrap_or_else(|e| panic!("paso {paso}: {e}"));
+        if paso % 50 == 0 {
+            let t = Tabla::abrir(&ruta).unwrap();
+            assert!(indice_correcto(&t), "paso {paso}");
+            assert_eq!(claves(&t, "COD").len(), n as usize, "paso {paso}");
+        }
+    }
+}
+
+#[test]
+fn candidato_no_admite_claves_repetidas() {
+    let e = Entorno::nuevo();
+    let mut doc = tag_doc();
+    doc.opciones |= 0x04; // CANDIDATE
+    let ruta = tabla_con_indice(&e.carpeta(), vec![doc]);
+    let dbf = std::fs::read(&ruta).unwrap();
+    let cdx = std::fs::read(e.carpeta().join("docs.cdx")).unwrap();
+    let mut w = e.abrir("docs");
+    // También contra un registro borrado (el 3), como VFP.
+    for otro in ["D00002", "D00003"] {
+        match w.cambiar(1, &[("NUM_DOC", texto(otro))], None, Ejecucion::Aplicar) {
+            Err(Error::ValorNoValido { motivo, .. }) => {
+                assert!(motivo.contains("candidato"), "{motivo}")
+            }
+            r => panic!("se esperaba ValorNoValido: {r:?}"),
+        }
+    }
+    assert_eq!(std::fs::read(&ruta).unwrap(), dbf);
+    assert_eq!(std::fs::read(e.carpeta().join("docs.cdx")).unwrap(), cdx);
+    // Su propia clave no cuenta.
+    assert!(
+        w.cambiar(
+            1,
+            &[("NUM_DOC", texto("D00001")), ("NOMBRE", texto("X"))],
+            None,
+            Ejecucion::Aplicar
+        )
+        .unwrap()
+        .escrito
+    );
+}
+
+#[test]
+fn indice_desactualizado_no_se_toca() {
+    let e = Entorno::nuevo();
+    // El índice dice que el registro 1 tiene la clave Z00001.
+    let mut doc = TagDef::nuevo("NUM_DOC", "NUM_DOC", 6, b' ');
+    for i in 1..=5u32 {
+        let k = if i == 1 {
+            "Z00001".to_string()
+        } else {
+            format!("D{i:05}")
+        };
+        doc = doc.entrada(k.as_bytes(), i);
+    }
+    let ruta = tabla_con_indice(&e.carpeta(), vec![doc]);
+    let dbf = std::fs::read(&ruta).unwrap();
+    let cdx = std::fs::read(e.carpeta().join("docs.cdx")).unwrap();
+    let mut w = e.abrir("docs");
+    let r = w.cambiar(1, &[("NUM_DOC", texto("A00001"))], None, Ejecucion::Aplicar);
+    assert!(matches!(r, Err(Error::IndiceInvalido { .. })), "{r:?}");
+    assert_eq!(std::fs::read(&ruta).unwrap(), dbf, "nada escrito a medias");
+    assert_eq!(std::fs::read(e.carpeta().join("docs.cdx")).unwrap(), cdx);
+}
+
+#[test]
+fn tags_unique_o_descendentes_siguen_bloqueados() {
+    let e = Entorno::nuevo();
+    let mut unico = tag_nombre();
+    unico.opciones |= 0x01;
+    let mut desc = tag_doc();
+    desc.descendente = true;
+    desc.entradas.reverse();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![desc, unico]);
     let antes = std::fs::read(&ruta).unwrap();
     let mut w = e.abrir("docs");
     let m = sin_permiso(w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar));
-    assert!(m.contains("NOMBRE") && m.contains("UPPER(NOMBRE)"), "{m}");
-    sin_permiso(w.cambiar(
-        1,
-        &[("IMPORTE", numero("1")), ("NUM_DOC", texto("X"))],
-        None,
-        Ejecucion::Aplicar,
-    ));
-    assert_eq!(
-        std::fs::read(&ruta).unwrap(),
-        antes,
-        "nada escrito a medias"
-    );
+    assert!(m.contains("UNIQUE"), "{m}");
+    let m = sin_permiso(w.cambiar(1, &[("NUM_DOC", texto("X"))], None, Ejecucion::Aplicar));
+    assert!(m.contains("descendente"), "{m}");
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
 }
 
 #[test]

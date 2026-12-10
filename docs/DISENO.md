@@ -31,10 +31,11 @@ fuentes    varias carpetas o DBC con nombre, validación pruebas/producción
 expr       parser y evaluador de expresiones VFP (claves de índice, filtros)
 cdx        búsqueda exacta, por prefijo y por rango
 dbc        lectura mínima: objetos y propiedades (triggers, reglas)
-escritura  cambios de campos no indexados, baja y recuperación (fase 5a)
+escritura  cambios de campos y memos, baja y recuperación (fases 5a–5c)
+cdx        mantenimiento al cambiar claves (fase 5c)
 ---------- pendientes ----------
 colacion   GENERAL y otras
-cdx        mantenimiento (altas, cambios de clave)
+cdx        altas
 dbc        nombres largos y relaciones del contenedor
 bloqueo    protocolo de bloqueo compatible con VFP (LockFileEx / fcntl)
 ```
@@ -157,7 +158,23 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      Prueba diferencial en `docs/vfp/5b_diferencial.prg`: con memos más
      cortos, que no caben, nuevos, vaciados, NULL, binarios y con acentos y
      CRLF, el DBF y el FPT que deja Madriguera son idénticos a los de VFP.
-   - *5c:* altas y mantenimiento del CDX (inserción y división de nodos).
+   - *5c, cambios de campos indexados:* el CDX se mantiene como VFP 9
+     (`cdx/escritura.rs`): borrado de la clave vieja e inserción de la nueva,
+     reparto con la hermana por bytes, divisiones, páginas nuevas al final y
+     hojas reescritas sobre sí mismas. Reglas deducidas de un experimento con
+     VFP (`docs/vfp/5c_experimento.prg`) cuyas 200 copias del CDX se
+     reproducen byte a byte salvo la cola de los nodos interiores, donde VFP
+     deja restos de memoria (`LECCIONES.md`, 20g). Antes de escribir se
+     comprueba que la clave vieja esté en el tag (si no, se rechaza) y que un
+     tag candidato no repita claves. Siguen bloqueados los campos de tags
+     `FOR`, `UNIQUE` o descendentes. Un segundo experimento
+     (`docs/vfp/5c_interiores.prg`, 300 inserciones en tres tags) fijó cómo
+     se parten los nodos interiores y el orden de los tags. Prueba
+     diferencial en `docs/vfp/5c_diferencial.prg`: 2 bajas y 300 `REPLACE`
+     sobre seis tags (carácter candidato, `UPPER()`, numérico, `DTOS()+`,
+     fecha-hora y entero); el DBF es idéntico al de VFP y el CDX también,
+     salvo la cola de los nodos interiores.
+   - *5c, altas:* pendiente.
 6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP,
    comprobados contra VFP real.
 

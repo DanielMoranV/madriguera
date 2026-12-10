@@ -1,19 +1,21 @@
-//! Escritura en tablas de pruebas, sin concurrencia (fases 5a y 5b).
+//! Escritura en tablas de pruebas, sin concurrencia (fases 5a a 5c).
 //!
-//! Solo se escribe lo que no obliga a mantener nada más:
-//!
-//! - **cambios** de campos que no aparecen en ninguna expresión ni filtro de
-//!   índice, ni tienen regla en el DBC, incluidos los memos `M` (fase 5b);
+//! - **cambios** de campos sin regla en el DBC, incluidos los memos `M` (fase
+//!   5b) y los campos indexados (fase 5c): el CDX se actualiza como VFP, ver
+//!   `cdx/escritura.rs`;
 //! - **baja lógica** (`DELETE`) y **recuperación** (`RECALL`).
 //!
 //! Todo lo demás se rechaza con [`Error::EscrituraNoPermitida`] antes de
-//! escribir: campos indexados (el CDX quedaría desactualizado), campos general
-//! y blob, tablas cuyo DBC tiene triggers o reglas que VFP ejecutaría y el
-//! motor no.
+//! escribir: campos de tags `FOR`, `UNIQUE` o descendentes, campos general y
+//! blob, tablas cuyo DBC tiene triggers o reglas que VFP ejecutaría y el motor
+//! no. Un cambio de clave se rechaza también si la clave vieja no está en su
+//! tag (el índice no corresponde a los datos) o si un tag candidato quedaría
+//! con claves repetidas.
 //!
 //! Orden de escritura (ver `docs/LECCIONES.md`, 17): los memos, `fsync`, el
-//! registro, `fsync`, la fecha de la cabecera, `fsync`. No se tocan el
-//! contador de registros ni el `0x1A` final.
+//! registro, `fsync`, las páginas nuevas del CDX, `fsync`, las que cambian,
+//! `fsync`, la fecha de la cabecera, `fsync`. No se tocan el contador de
+//! registros ni el `0x1A` final.
 //!
 //! Memos, como VFP: un memo vacío deja el puntero a 0; si el texto nuevo cabe
 //! en los bloques que ya ocupa el viejo, se sobrescribe en el sitio (solo
@@ -30,6 +32,7 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Local, NaiveDate};
 
+use crate::cdx::escritura::{EditorCdx, TagEditable};
 use crate::codepage::Codepage;
 use crate::dbc::{propiedad, Dbc};
 use crate::dbf::codificar::{codificar, datos_memo};
@@ -38,7 +41,8 @@ use crate::dbf::{
 };
 use crate::error::{Error, Resultado};
 use crate::es::{ArchivoEscritura, Origen};
-use crate::indice::Indice;
+use crate::expr::{Contexto, Expresion};
+use crate::indice::{Indice, TagIndice};
 use crate::memo::{bloque_fpt, bloques_fpt, FormatoMemo, CABECERA_FPT, TIPO_FPT_TEXTO};
 
 /// Simular (calcular el resultado sin tocar el archivo) o aplicar.
@@ -105,6 +109,32 @@ pub struct Escritor {
     memo: Option<Arc<ArchivoEscritura>>,
     /// Por qué no se pueden escribir los memos de la tabla, si es el caso.
     motivo_memo: Option<String>,
+    /// CDX abierto para escribir y tags que el motor mantiene.
+    cdx: Option<CdxEscribible>,
+}
+
+/// Opción de tag candidato (`INDEX ON … CANDIDATE`): claves sin repetir.
+const OPCION_CANDIDATO: u8 = 0x04;
+
+struct CdxEscribible {
+    archivo: ArchivoEscritura,
+    /// En orden de creación (posición de su cabecera en el CDX), que es en el
+    /// que VFP los actualiza: de él depende qué páginas nuevas recibe cada uno.
+    tags: Vec<TagMantenido>,
+}
+
+struct TagMantenido {
+    tag: TagEditable,
+    cabecera: u64,
+    expresion: Expresion,
+    candidato: bool,
+}
+
+/// Cambio de clave en un tag: (tag, clave vieja, clave nueva).
+struct CambioClave {
+    tag: usize,
+    vieja: Vec<u8>,
+    nueva: Vec<u8>,
 }
 
 /// Un memo que hay que escribir antes que el registro.
@@ -142,6 +172,7 @@ impl Escritor {
             bloqueo_campos: BTreeMap::new(),
             memo,
             motivo_memo,
+            cdx: None,
         };
         e.calcular_bloqueos();
         Ok(e)
@@ -205,38 +236,19 @@ impl Escritor {
                 Err(e) => todo.push(format!("no se pudo leer el índice: {e}")),
                 Ok(None) => {}
                 Ok(Some(indice)) => {
+                    let archivo = ArchivoEscritura::abrir(indice.archivo().ruta());
+                    let mut mantenidos = Vec::new();
                     for t in indice.tags() {
-                        match &t.expresion {
-                            Err(e) => todo.push(format!(
-                                "la expresión del tag {} no se entiende ({e}); no se sabe qué campos usa",
-                                t.nombre()
-                            )),
-                            Ok(x) => {
-                                for campo in x.campos_usados(&cab) {
-                                    self.bloquear_campo(
-                                        campo,
-                                        format!("lo usa el tag {} ({})", t.nombre(), x.texto()),
-                                    );
-                                }
+                        let filtro_campos = match &t.filtro {
+                            None => Vec::new(),
+                            Some(Err(e)) => {
+                                todo.push(format!(
+                                    "el filtro FOR del tag {} no se entiende ({e})",
+                                    t.nombre()
+                                ));
+                                Vec::new()
                             }
-                        }
-                        match &t.filtro {
-                            None => {}
-                            Some(Err(e)) => todo.push(format!(
-                                "el filtro FOR del tag {} no se entiende ({e})",
-                                t.nombre()
-                            )),
                             Some(Ok(f)) => {
-                                for campo in f.campos_usados(&cab) {
-                                    self.bloquear_campo(
-                                        campo,
-                                        format!(
-                                            "lo usa el filtro del tag {} ({})",
-                                            t.nombre(),
-                                            f.texto()
-                                        ),
-                                    );
-                                }
                                 if f.texto().to_ascii_uppercase().contains("DELETED") {
                                     bajas.push(format!(
                                         "el filtro del tag {} depende de DELETED() ({})",
@@ -244,8 +256,65 @@ impl Escritor {
                                         f.texto()
                                     ));
                                 }
+                                f.campos_usados(&cab)
+                                    .into_iter()
+                                    .map(|c| {
+                                        (
+                                            c.to_string(),
+                                            format!(
+                                                "lo usa el filtro del tag {} ({})",
+                                                t.nombre(),
+                                                f.texto()
+                                            ),
+                                        )
+                                    })
+                                    .collect()
+                            }
+                        };
+                        for (campo, m) in filtro_campos {
+                            self.bloquear_campo(&campo, m);
+                        }
+                        let x = match &t.expresion {
+                            Err(e) => {
+                                todo.push(format!(
+                                    "la expresión del tag {} no se entiende ({e}); no se sabe qué campos usa",
+                                    t.nombre()
+                                ));
+                                continue;
+                            }
+                            Ok(x) => x,
+                        };
+                        match (no_mantenible(t), &archivo) {
+                            (None, Ok(_)) => mantenidos.push(TagMantenido {
+                                tag: TagEditable::from(&t.tag),
+                                cabecera: t.tag.offset_cabecera,
+                                expresion: x.clone(),
+                                candidato: t.tag.opciones & OPCION_CANDIDATO != 0,
+                            }),
+                            (motivo, archivo) => {
+                                let motivo = motivo.unwrap_or_else(|| match archivo {
+                                    Err(e) => format!("no se pudo abrir el CDX para escribir: {e}"),
+                                    Ok(_) => unreachable!(),
+                                });
+                                for campo in x.campos_usados(&cab) {
+                                    self.bloquear_campo(
+                                        campo,
+                                        format!(
+                                            "lo usa el tag {} ({}), que {motivo}",
+                                            t.nombre(),
+                                            x.texto()
+                                        ),
+                                    );
+                                }
                             }
                         }
+                    }
+                    mantenidos.sort_by_key(|t| t.cabecera);
+                    if let (Ok(archivo), false) = (archivo, mantenidos.is_empty()) {
+                        self.cdx = Some(CdxEscribible {
+                            archivo,
+                            tags: mantenidos,
+                        });
                     }
                 }
             }
@@ -450,7 +519,75 @@ impl Escritor {
                 _ => {}
             }
         }
-        self.terminar(numero, antes_crudo, antes, nuevo, memos, ejecucion)
+        let claves = self.cambios_de_clave(&antes_crudo, &nuevo)?;
+        self.terminar(numero, antes_crudo, antes, nuevo, memos, claves, ejecucion)
+    }
+
+    /// Claves que cambian en los tags mantenidos.
+    fn cambios_de_clave(&self, antes: &[u8], nuevo: &[u8]) -> Resultado<Vec<CambioClave>> {
+        let Some(cdx) = &self.cdx else {
+            return Ok(Vec::new());
+        };
+        let cabecera = self.tabla.cabecera();
+        let mut v = Vec::new();
+        for (i, t) in cdx.tags.iter().enumerate() {
+            let clave = |registro| {
+                t.expresion
+                    .clave(&Contexto { cabecera, registro }, t.tag.longitud_clave)
+                    .map_err(|e| {
+                        self.no_permitida(format!(
+                            "no se pudo calcular la clave del tag {}: {e}",
+                            t.tag.nombre
+                        ))
+                    })
+            };
+            let (vieja, nueva) = (clave(antes)?, clave(nuevo)?);
+            if vieja != nueva {
+                v.push(CambioClave {
+                    tag: i,
+                    vieja,
+                    nueva,
+                });
+            }
+        }
+        Ok(v)
+    }
+
+    /// Aplica los cambios de clave en memoria: comprueba que cada clave vieja
+    /// esté en su tag (si no, el motor no calcula la clave como VFP o el índice
+    /// está desactualizado, y no se escribe nada) y que un candidato no quede
+    /// con claves repetidas.
+    fn preparar_cdx<'c>(
+        cdx: &'c CdxEscribible,
+        numero: u32,
+        claves: &[CambioClave],
+    ) -> Resultado<Option<EditorCdx<'c>>> {
+        if claves.is_empty() {
+            return Ok(None);
+        }
+        let mut ed = EditorCdx::nuevo(&cdx.archivo)?;
+        for c in claves {
+            let t = &cdx.tags[c.tag];
+            if t.candidato {
+                let otros: Vec<u32> = ed
+                    .registros_con_clave(&t.tag, &c.nueva)?
+                    .into_iter()
+                    .filter(|&r| r != numero)
+                    .collect();
+                if let Some(r) = otros.first() {
+                    return Err(Error::ValorNoValido {
+                        campo: t.tag.nombre.clone(),
+                        motivo: format!(
+                            "el tag candidato {} ya tiene esa clave en el registro {r}",
+                            t.tag.nombre
+                        ),
+                    });
+                }
+            }
+            ed.borrar(&t.tag, &c.vieja, numero)?;
+            ed.insertar(&t.tag, &c.nueva, numero)?;
+        }
+        Ok(Some(ed))
     }
 
     /// Baja lógica (`DELETE`). Si ya estaba borrado no escribe nada.
@@ -494,7 +631,15 @@ impl Escritor {
         if cambia {
             nuevo[0] = bandera;
         }
-        self.terminar(numero, antes_crudo, antes, nuevo, Vec::new(), ejecucion)
+        self.terminar(
+            numero,
+            antes_crudo,
+            antes,
+            nuevo,
+            Vec::new(),
+            Vec::new(),
+            ejecucion,
+        )
     }
 
     /// Lee el registro y comprueba lo esperado.
@@ -519,6 +664,7 @@ impl Escritor {
         Ok(v.pop().map(|(_, b)| b).unwrap_or_default())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn terminar(
         &mut self,
         numero: u32,
@@ -526,6 +672,7 @@ impl Escritor {
         antes: Registro,
         mut nuevo: Vec<u8>,
         memos: Vec<MemoPendiente>,
+        claves: Vec<CambioClave>,
         ejecucion: Ejecucion,
     ) -> Resultado<Cambio> {
         let mut despues = self.tabla.decodificar(numero, &nuevo)?;
@@ -542,6 +689,10 @@ impl Escritor {
                 };
             }
         }
+        let editor = match &self.cdx {
+            Some(cdx) => Self::preparar_cdx(cdx, numero, &claves)?,
+            None => None,
+        };
         let hay_cambio = nuevo != antes_crudo || !memos.is_empty();
         if ejecucion == Ejecucion::Simular || !hay_cambio {
             return Ok(Cambio {
@@ -572,6 +723,11 @@ impl Escritor {
             self.archivo
                 .escribir_en(self.tabla.offset(numero), &nuevo)?;
             self.archivo.sincronizar()?;
+        }
+        // El índice, después del registro: si algo falla a medias, el CDX se
+        // arregla con REINDEX; el registro es el dato.
+        if let Some(ed) = editor {
+            ed.escribir()?;
         }
         self.actualizar_fecha(Local::now().date_naive())?;
         self.tabla.refrescar()?;
@@ -650,6 +806,19 @@ impl Escritor {
 
 /// Abre el FPT para escribir, o explica por qué sus memos no se pueden
 /// cambiar.
+/// Por qué el motor no puede mantener un tag, o `None` si puede.
+fn no_mantenible(t: &TagIndice) -> Option<String> {
+    if t.tag.tiene_filtro() {
+        Some("tiene filtro FOR (pendiente de verificar contra VFP)".into())
+    } else if t.tag.es_unico() {
+        Some("es UNIQUE (pendiente de verificar contra VFP)".into())
+    } else if t.tag.descendente {
+        Some("es descendente (pendiente de verificar contra VFP)".into())
+    } else {
+        None
+    }
+}
+
 fn abrir_memo(tabla: &Tabla) -> (Option<Arc<ArchivoEscritura>>, Option<String>) {
     let hay_memos = tabla
         .cabecera()
