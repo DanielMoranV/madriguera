@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/madriguera", "crates/madriguera-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"

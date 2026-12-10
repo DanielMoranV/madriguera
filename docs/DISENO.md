@@ -1,0 +1,144 @@
+# Diseño de Madriguera
+
+## Objetivo
+
+Un motor que lea y, más adelante, escriba tablas Visual FoxPro (DBF, memos FPT,
+índices CDX y contenedores DBC) de forma rápida y fiel al formato, desde Windows
+o Linux, con los archivos en disco local o en una carpeta compartida de la red
+local, y sin depender de ningún sistema concreto.
+
+No es un framework web ni ejecuta código FoxPro. Es la capa de almacenamiento.
+
+## Principios
+
+1. **Fiel al formato y tolerante con los datos.** Una estructura inválida es un
+   error; un dato dañado dentro de un campo, no (`Valor::Invalido`).
+2. **Los archivos son de otro.** El sistema FoxPro sigue escribiendo. El motor
+   nunca confía en su propia caché sin comprobar la firma del archivo.
+3. **Pensado para la red.** Lo que cuesta es cada viaje de ida y vuelta.
+4. **Genérico.** Todo se deduce de los archivos; lo específico de cada
+   instalación vive en la configuración de fuentes, fuera del motor.
+5. **Escribir es la última fase**, con las mayores garantías.
+
+## Arquitectura
+
+```text
+es         E/S por posición, firma de archivos, nombres sin distinguir mayúsculas
+codepage   decodificación de textos según la marca de la cabecera
+dbf        cabecera, campos, valores, registros, recorridos
+memo       FPT y DBT
+fuentes    varias carpetas o DBC con nombre, validación pruebas/producción
+---------- pendientes ----------
+expr       parser y evaluador de expresiones VFP (claves de índice, filtros)
+colacion   MACHINE, GENERAL y otras
+cdx        búsqueda exacta, por prefijo y por rango; después, mantenimiento
+dbc        tablas, nombres largos y relaciones del contenedor
+bloqueo    protocolo de bloqueo compatible con VFP (LockFileEx / fcntl)
+consulta   proveedor de tablas para DataFusion y DuckDB, con filtros resueltos por CDX
+```
+
+### E/S
+
+`es::Origen` es un trait con lectura por posición y firma. Hoy tiene una
+implementación, `Archivo`, que sirve para disco local, unidades de red y rutas
+UNC en Windows, y montajes CIFS en Linux. El trait permite añadir después un
+cliente SMB integrado, que no dependería de cómo esté montada la carpeta.
+
+- Sin `mmap`: sobre la red, un archivo truncado por otro proceso puede tumbar
+  el proceso.
+- Errores de bloqueo (`EACCES`/`EPERM` en lectura sobre CIFS; violación de
+  bloqueo en Windows) se informan como `Error::Ocupado`.
+
+### Tablas
+
+`Tabla` toma una foto al abrirse: el número de registros queda fijo hasta
+`refrescar()`. Así, un recorrido no ve registros a medias que otro proceso esté
+añadiendo. El conteo por omisión es físico (ver `LECCIONES.md`, 1).
+
+## Fuentes múltiples
+
+Una **fuente** es una carpeta (y opcionalmente un DBC) con nombre. Las tablas
+se nombran `fuente.tabla`, de modo que dos sistemas con archivos del mismo
+nombre no se confunden. Ver `madriguera.ejemplo.toml`.
+
+Reglas de la configuración:
+
+- `modo = "escritura"` exige `prueba_de`: solo se escribe en copias de pruebas.
+- Una fuente de pruebas no puede resolver a la misma carpeta que su producción.
+- Las relaciones vendrán del DBC si existe, o de un archivo declarado por
+  fuente (`relaciones`) para tablas libres. Las relaciones entre fuentes se
+  declaran aparte.
+
+## Comunicación con el exterior
+
+Los archivos están en disco local o en la red local, así que algún proceso del
+motor corre dentro de esa red. Lo que viaja a los clientes son resultados, no
+archivos.
+
+| Forma | Para qué | Estado |
+|---|---|---|
+| Librería Rust | Núcleo | **fase 1** |
+| CLI `madriguera` | Diagnóstico, exportación, scripts | **fase 1** (`inspeccionar`, `volcar`, `fuentes`) |
+| Librería Python (PyO3, wheels Windows/Linux) | ETL, FastAPI; resultados en Arrow | pendiente |
+| API en C (cdylib + header) | .NET, Go, otros lenguajes | pendiente |
+| Servidor LAN: protocolo PostgreSQL | SQL de lectura desde psql, DBeaver, Power BI, psycopg | pendiente |
+| Servidor LAN: HTTP/JSON | Búsquedas puntuales, estado, salud; más adelante, escritura | pendiente |
+| Servidor LAN: Arrow Flight | Transferencias masivas | opcional |
+
+**Escritura remota.** No por SQL libre, sino con una API explícita: localización
+por clave de negocio, `dry_run` por omisión, clave de idempotencia, auditoría
+(valor anterior y nuevo) y permisos por fuente y por campo.
+
+**Avisos de cambios.** inotify no funciona sobre CIFS, así que el método general
+es sondear la firma de cada tabla y emitir los registros nuevos o cambiados. En
+Windows se puede añadir la notificación nativa de cambios.
+
+### Despliegue en la red local
+
+- **A. En el servidor de aplicaciones, contra la carpeta compartida.** Funciona,
+  pero cada lectura paga la latencia de SMB.
+- **B. En el servidor de archivos.** Disco local, sin latencia de SMB. Si es
+  Windows, los bloqueos del motor y los de los clientes FoxPro que entran por
+  SMB los gestiona el mismo sistema. Lo ideal para uso intenso.
+- **C. Mixto.** Servidor en B; los procesos que necesitan velocidad usan la
+  librería directamente.
+
+**Seguridad del servidor.** Solo interfaces de la red local; tokens por cliente;
+permisos por fuente; TLS recomendado si viajan datos personales.
+
+## Fases
+
+1. **Lectura de tablas** — *en curso*. DBF, FPT/DBT, codepages, `_NullFlags`,
+   diagnóstico, fuentes múltiples, CLI. CI en Windows y Linux.
+2. **Índices CDX en lectura.** Claves de carácter, numéricas, de fecha y enteras;
+   búsqueda exacta, por prefijo y por rango; tags descendentes; colaciones;
+   evaluador de expresiones con las funciones que aparezcan en los tags reales;
+   modo `verificar` contra recorrido completo.
+3. **Consultas y bindings.** Librería Python, proveedor para DataFusion/DuckDB,
+   relaciones del DBC y declaradas.
+4. **Servidor LAN.** Protocolo PostgreSQL y HTTP.
+5. **Escritura en carpeta de pruebas, sin concurrencia.** Alta, cambio y baja
+   lógica manteniendo CDX y FPT; validada abriendo las tablas en VFP.
+6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP,
+   comprobados contra VFP real.
+
+## Pruebas
+
+- Unitarias y de integración con tablas sintéticas generadas en las propias
+  pruebas (`crates/madriguera/tests/comun`).
+- **Pendiente:** corpus de referencia generado por Visual FoxPro 9 real (una
+  máquina virtual Windows) y pruebas diferenciales: cada operación del motor
+  se compara byte a byte con lo que produce VFP. Imprescindible antes de
+  escribir.
+- **Pendiente:** matriz de red: Windows contra recurso de Windows, Linux con
+  CIFS contra Windows, Linux contra Samba, y acceso local; más una prueba con
+  FoxPro añadiendo registros mientras el motor lee.
+- Las pruebas contra tablas reales se ejecutan aparte, en el servidor donde
+  están los datos, contra fuentes de pruebas. Los datos nunca entran al
+  repositorio.
+
+## Decisiones pendientes
+
+- Licencia del proyecto.
+- Si se publica en crates.io / PyPI (los nombres `madriguera` están libres en
+  ambos a diciembre de 2026).

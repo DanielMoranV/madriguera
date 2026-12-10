@@ -1,0 +1,19 @@
+# Copiar como madriguera.toml (ese nombre está en .gitignore) y ajustar rutas.
+# Las rutas relativas se resuelven respecto a la carpeta de este archivo.
+
+# Fuente de producción: solo lectura (modo por omisión).
+[fuentes.ventas]
+ruta = '\\servidor\datos\ventas'      # Windows: ruta UNC o unidad mapeada
+# ruta = "/mnt/datos/ventas"           # Linux: montaje CIFS
+
+# Copia de pruebas: la única que puede tener modo escritura.
+# Se rechaza si resuelve a la misma carpeta que su fuente de producción.
+[fuentes.ventas_prueba]
+ruta = "/mnt/datos/pruebas/ventas"
+modo = "escritura"
+prueba_de = "ventas"
+
+# Otra base independiente. La codepage se usa solo para tablas sin marca.
+[fuentes.inventario]
+ruta = "/mnt/datos/inventario"
+codepage = "cp1252"

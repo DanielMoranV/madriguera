@@ -1,0 +1,23 @@
+/target
+
+# Datos reales: NUNCA se versionan (pueden ser datos clínicos o personales).
+# Las pruebas generan tablas sintéticas en directorios temporales.
+*.dbf
+*.DBF
+*.cdx
+*.CDX
+*.fpt
+*.FPT
+*.dbt
+*.DBT
+*.idx
+*.IDX
+*.dbc
+*.DBC
+*.dct
+*.DCT
+*.dcx
+*.DCX
+
+# Configuración local con rutas reales
+/madriguera.toml

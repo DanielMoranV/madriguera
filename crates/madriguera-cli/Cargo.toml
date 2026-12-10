@@ -1,0 +1,20 @@
+[package]
+name = "madriguera-cli"
+description = "Línea de comandos de Madriguera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "madriguera"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5.61", features = ["derive"] }
+csv = "1.4.0"
+madriguera = { path = "../madriguera" }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+[lints]
+workspace = true
