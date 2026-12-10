@@ -137,14 +137,16 @@ permisos por fuente; TLS recomendado si viajan datos personales.
    - *Pendiente:* validar el protocolo PostgreSQL con DBeaver y Power BI.
 5. **Escritura en carpeta de pruebas, sin concurrencia.** Por etapas, de menor a
    mayor riesgo; cada una validada contra VFP 9 real.
-   - *5a, hecha, pendiente de la prueba diferencial con VFP:* cambio de campos
+   - *5a, hecha y validada byte a byte contra VFP 9:* cambio de campos
      que no usa ningún índice y baja/recuperación lógica, desde la librería
      (`Fuente::abrir_escritura`, `Escritor`) y la CLI (`escribible`,
      `cambiar`, `borrar`, `recuperar`; simulación por omisión y auditoría en
      JSONL). Se rechaza antes de escribir: campos de índice o de filtro `FOR`,
      bajas si un filtro usa `DELETED()`, tags que el motor no entiende, tablas
      cuyo DBC tiene triggers de update/delete o reglas, memos, autoincrementales
-     y campos `V`/`Q`. Ver `docs/vfp/5a_diferencial.prg`.
+     y campos `V`/`Q`. Prueba diferencial en `docs/vfp/5a_diferencial.prg`: con
+     REPLACE de todos los tipos, NULL, BLANK y DELETE, el DBF y el CDX que deja
+     Madriguera son idénticos a los de VFP.
    - *5b:* memos FPT (escribir bloques nuevos, nunca reutilizar).
    - *5c:* altas y mantenimiento del CDX (inserción y división de nodos).
 6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP,

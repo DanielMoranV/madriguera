@@ -422,7 +422,10 @@ fn nulos_en_nullflags() {
     assert_ne!(r.valor("FECHA"), Some(&Valor::Nulo));
     let t = Tabla::abrir(&ruta).unwrap();
     let nf = t.cabecera().longitud_cabecera + 1 + 8 + 4;
-    assert_eq!(std::fs::read(&ruta).unwrap()[nf], 0b10);
+    let bytes = std::fs::read(&ruta).unwrap();
+    assert_eq!(bytes[nf], 0b10);
+    // Como VFP: el contenido del campo no se toca, solo el bit.
+    assert_eq!(&bytes[nf - 4..nf], b"x   ");
 
     w.cambiar(1, &[("NOTA", texto("ok"))], None, Ejecucion::Aplicar)
         .unwrap();
@@ -608,4 +611,39 @@ fn dbc_ausente_bloquea() {
     let w = e.abrir("docs");
     assert!(w.bloqueo_cambios().unwrap().contains("DBC"));
     assert!(w.bloqueo_bajas().is_some());
+}
+
+#[test]
+fn fecha_hora_como_vfp_ida_y_vuelta() {
+    let e = Entorno::nuevo();
+    ConstructorDbf::vfp()
+        .campo("T", b'T', 8, 0)
+        .registro(b' ', &[&[0; 8]])
+        .escribir(&e.carpeta(), "fh.dbf");
+    let ruta = e.carpeta().join("fh.dbf");
+    let hora = NaiveDate::from_ymd_opt(2026, 12, 10)
+        .unwrap()
+        .and_hms_opt(8, 30, 15)
+        .unwrap();
+    e.abrir("fh")
+        .cambiar(
+            1,
+            &[("T", Valor::FechaHora(hora))],
+            None,
+            Ejecucion::Aplicar,
+        )
+        .unwrap();
+    let t = Tabla::abrir(&ruta).unwrap();
+    let o = t.cabecera().longitud_cabecera + 1;
+    let bytes = std::fs::read(&ruta).unwrap();
+    // Lo mismo que escribió VFP 9 en la prueba diferencial.
+    assert_eq!(
+        &bytes[o..o + 8],
+        &[0xC9, 0x8E, 0x25, 0x00, 0xD7, 0x25, 0xD3, 0x01]
+    );
+    // Y se lee como la hora exacta, no 08:30:14.999.
+    assert_eq!(
+        t.registro(1).unwrap().valor("T"),
+        Some(&Valor::FechaHora(hora))
+    );
 }

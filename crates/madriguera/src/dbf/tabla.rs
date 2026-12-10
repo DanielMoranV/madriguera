@@ -875,6 +875,14 @@ fn decodificar_fecha_hora(crudo: &[u8]) -> Valor {
     if !(0..MS_POR_DIA).contains(&ms) {
         return invalido("milisegundos fuera del día");
     }
+    // VFP guarda a menudo un milisegundo menos que la hora en segundos exactos
+    // (08:30:15 → 30614999 ms; ver `docs/LECCIONES.md`, 20d): se lee como el
+    // segundo siguiente. Al escribir se reproduce el mismo truncado.
+    let ms = if ms % 1000 == 999 && ms + 1 < MS_POR_DIA {
+        ms + 1
+    } else {
+        ms
+    };
     let hora = NaiveTime::from_num_seconds_from_midnight_opt(
         (ms / 1000) as u32,
         ((ms % 1000) * 1_000_000) as u32,

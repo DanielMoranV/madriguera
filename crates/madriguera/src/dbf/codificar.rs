@@ -18,6 +18,9 @@ use crate::codepage::Codepage;
 
 /// Bytes de un campo listos para copiar en el registro, y si el campo queda
 /// NULL (bit en `_NullFlags`).
+///
+/// Con NULL, `bytes` está vacío: VFP solo enciende el bit y deja el contenido
+/// del campo como estaba (comprobado con VFP 9, `docs/vfp/5a_diferencial.prg`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Codificado {
     pub bytes: Vec<u8>,
@@ -43,7 +46,7 @@ pub(crate) fn codificar(
             return Err("el campo no admite NULL".into());
         }
         return Ok(Codificado {
-            bytes: en_blanco(campo.tipo, largo),
+            bytes: Vec::new(),
             nulo: true,
         });
     }
@@ -167,15 +170,6 @@ pub(crate) fn codificar(
     Ok(Codificado { bytes, nulo: false })
 }
 
-/// Contenido del campo cuando es NULL: lo mismo que en blanco.
-fn en_blanco(tipo: TipoCampo, largo: usize) -> Vec<u8> {
-    use TipoCampo::*;
-    match tipo {
-        FechaHora | Entero | Doble | Moneda | Memo | General | Blob | Varbinary => vec![0; largo],
-        _ => vec![b' '; largo],
-    }
-}
-
 fn rellenar(b: &mut Vec<u8>, largo: usize, relleno: u8) -> Result<(), String> {
     if b.len() > largo {
         return Err(format!(
@@ -239,11 +233,30 @@ fn fecha_hora(f: NaiveDateTime) -> Result<Vec<u8>, String> {
         return Err("VFP guarda milisegundos; el valor tiene más precisión".into());
     }
     let juliano = i64::from(f.date().num_days_from_ce()) + DESFASE_JULIANO_CE;
-    let ms =
-        i64::from(f.num_seconds_from_midnight()) * 1000 + i64::from(f.nanosecond() / 1_000_000);
+    let segundos = i64::from(f.num_seconds_from_midnight());
+    let ms = if f.nanosecond() == 0 {
+        milisegundos_vfp(juliano, segundos)
+    } else {
+        // VFP no produce milisegundos sueltos; otros programas sí. Se guardan
+        // tal cual.
+        segundos * 1000 + i64::from(f.nanosecond() / 1_000_000)
+    };
     let mut v = (juliano as i32).to_le_bytes().to_vec();
     v.extend_from_slice(&(ms as i32).to_le_bytes());
     Ok(v)
+}
+
+/// Milisegundos que guarda VFP 9 para una hora en segundos exactos.
+///
+/// VFP calcula con la fecha-hora como un double (día juliano más fracción del
+/// día) y trunca, así que a menudo guarda un milisegundo menos: las 08:30:15
+/// del 10/12/2026 quedan como 30614999. Comprobado con VFP 9
+/// (`docs/vfp/5a_diferencial.prg`) y con 673.879 de 673.925 valores de las
+/// tablas reales.
+fn milisegundos_vfp(juliano: i64, segundos: i64) -> i64 {
+    let j = juliano as f64;
+    let x = j + segundos as f64 / 86_400.0;
+    ((x - j) * 86_400_000.0).floor() as i64
 }
 
 #[cfg(test)]
@@ -333,6 +346,15 @@ mod pruebas {
         let b = cod(&t, Valor::FechaHora(fh)).unwrap();
         assert_eq!(i32::from_le_bytes(b[0..4].try_into().unwrap()), 2_461_385);
         assert_eq!(i32::from_le_bytes(b[4..8].try_into().unwrap()), 49_507_250);
+        // Segundos exactos: el mismo truncado que VFP.
+        let ms = |b: Vec<u8>| i32::from_le_bytes(b[4..8].try_into().unwrap());
+        let a_las = |h, m, s| Valor::FechaHora(f.and_hms_opt(h, m, s).unwrap());
+        assert_eq!(ms(cod(&t, a_las(8, 30, 15)).unwrap()), 30_614_999);
+        assert_eq!(ms(cod(&t, a_las(12, 0, 0)).unwrap()), 43_200_000);
+        assert_eq!(ms(cod(&t, a_las(0, 0, 0)).unwrap()), 0);
+        let otra = NaiveDate::from_ymd_opt(2021, 6, 23).unwrap();
+        let dato_real = Valor::FechaHora(otra.and_hms_opt(7, 16, 17).unwrap());
+        assert_eq!(ms(cod(&t, dato_real).unwrap()), 26_176_999);
         let l = campo(b'L', 1, 0, 0);
         assert_eq!(cod(&l, Valor::Logico(true)).unwrap(), b"T");
         assert_eq!(cod(&l, Valor::Vacio).unwrap(), b" ");

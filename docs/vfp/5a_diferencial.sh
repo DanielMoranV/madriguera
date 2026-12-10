@@ -42,7 +42,7 @@ for f in DIF.DBF DIF.CDX; do
         echo "$f: idéntico"
     else
         echo "$f: DISTINTO (offset, octal VFP, octal Madriguera):"
-        cmp -l "$a" "$b" | head -40
+        cmp -l "$a" "$b" | head -40 || true
     fi
 done
 "$M" validar-indice "$(find "$B" -maxdepth 1 -iname DIF.DBF | head -1)"

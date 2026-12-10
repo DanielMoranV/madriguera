@@ -369,8 +369,11 @@ impl Escritor {
                 campo: clave.clone(),
                 motivo,
             })?;
-            nuevo[campo.desplazamiento..campo.desplazamiento + campo.longitud]
-                .copy_from_slice(&cod.bytes);
+            // Con NULL, VFP deja el contenido del campo como estaba.
+            if !cod.nulo {
+                nuevo[campo.desplazamiento..campo.desplazamiento + campo.longitud]
+                    .copy_from_slice(&cod.bytes);
+            }
             match (campo.bit_nulo, cab.indice_nullflags) {
                 (Some(bit), Some(i)) => {
                     let nf = &cab.campos[i];

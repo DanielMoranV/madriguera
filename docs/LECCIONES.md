@@ -202,29 +202,63 @@ clave de negocio y se relee el registro una vez tomado el bloqueo
 
 VFP ejecuta los triggers de update, delete e insert del DBC en cada escritura;
 en Sisclin son de integridad referencial (`__ri_update_sc0011()`,
-`__ri_delete_sc0011()`) en sc0011, sc0015, sc0017, sc0019 y sc00f7. Quien
+`__ri_delete_sc0011()`) en sc0011, sc0015 y sc0017 (confirmado con
+`DBGETPROP` en VFP 9). Quien
 escribe los archivos directamente se los salta y puede dejar hijos huérfanos.
-El `.dct` guarda además código viejo de procedimientos que ya no está enganchado
-a ninguna tabla: lo que cuenta son las propiedades de cada objeto, no buscar
-texto en el memo.
+El `.dct` guarda además código viejo de procedimientos y propiedades que ya no
+está enganchado a ninguna tabla (aparecen `__ri_*_sc0019` y `__ri_*_sc00f7`):
+lo que cuenta son las propiedades vivas de cada objeto, no buscar texto en el
+memo.
 
 - **Aplicado (fase 5a):** el módulo `dbc` lee las propiedades (id 15 update,
   16 delete, 9 regla) y `Escritor` rechaza los cambios o bajas afectados. Una
   propiedad desconocida también bloquea.
 
-### 20c. Cómo deja VFP los valores en blanco
+### 20c. Cómo deja VFP los valores en blanco y los NULL
 
-En las tablas reales: `T` en blanco son 8 bytes a cero; `D`, `N` y `L` en
-blanco son espacios. El escritor hace lo mismo.
+En las tablas reales y con `BLANK` en VFP 9: `T` en blanco son 8 bytes a cero;
+`D`, `N`, `F` y `L` en blanco son espacios (un lógico en blanco es `0x20`, no
+`F`). Poner `.NULL.` solo enciende el bit en `_NullFlags`: el campo conserva
+sus bytes anteriores. El escritor hace lo mismo (`docs/vfp/5a_diferencial.prg`).
+
+### 20d. VFP guarda un milisegundo menos
+
+VFP calcula la fecha-hora como un double (día juliano más fracción del día) y
+trunca los milisegundos: las 08:30:15 quedan como 30614999 ms. En las tablas
+reales la mitad de los valores `T` terminan en 999. La fórmula
+`floor(((J + s/86400) - J) * 86400000)` reproduce 673.879 de 673.925 valores.
+
+- **Aplicado:** el escritor usa esa fórmula para horas en segundos exactos, y
+  la lectura (JSON, CSV, Arrow, Python, servidor) muestra un valor terminado en
+  999 ms como el segundo siguiente. Un `.999` auténtico escrito por otro
+  programa se lee también redondeado; es el precio de mostrar bien la mitad de
+  los datos.
+
+### 20e. La clave CDX de una fecha-hora multiplica por 1/86400
+
+- **Qué pasó:** los cuatro tags `T` reales (FHF_DV, FHI_DV de sc00fd, FH_TUR
+  de sc1001, FEC_OPE de sc0030) fallaban en `validar-indice` en el último
+  bit: unas 170.000 de 226.057 claves. Ni `J + ms/86400000` ni sus versiones
+  redondeadas, truncadas o en precisión extendida de x87 las explicaban.
+- **La fórmula:** VFP redondea al segundo y **multiplica** por el inverso:
+  `(J·86400 + s) × (1/86400)`. Como `1/86400` no es exacto en un `double`, el
+  producto queda a veces un ULP por debajo de `J + s/86400`. Coincide con las
+  226.057 claves.
+- **Cómo se encontró:** se compararon todas las claves reales con candidatas
+  calculadas en aritmética exacta (`fractions`). El patrón de "un ULP menos
+  cuando el redondeo sube más de ~0,24 ULP" era la huella del inverso.
+- **Regla:** antes de buscar redondeos raros, probar `a × (1/b)`, que es como
+  divide un compilador con optimizaciones agresivas.
+- **Dato sucio:** en la copia de pruebas, sc1001 registro 142838 tiene `FH_TUR`
+  vacío y el índice conserva una fecha de 2025-05-26: el CDX está
+  desactualizado. `validar-indice` lo detecta con razón.
 
 ### 20. Lo que falta comprobar
 
 - Que los rangos que bloquea el escritor sean **los mismos** que bloquea
   FoxPro. Si no lo son, los bloqueos no se excluyen entre sí.
 - Escribir mientras FoxPro tiene la tabla abierta.
-- Que un campo NULL quede con los mismos bytes que deja VFP (el escritor pone
-  el bit en `_NullFlags` y deja el campo en blanco) y el formato de `V`/`Q`.
-  Lo responde `docs/vfp/5a_diferencial.prg`.
+- El formato de `V`/`Q` (no hay campos de esos tipos en las tablas reales).
 
 ## Operación
 

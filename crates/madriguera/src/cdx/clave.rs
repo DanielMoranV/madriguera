@@ -12,8 +12,8 @@
 //!   pesos distintos y aún no se reproducen.
 //! - **Lógicos**: `T` o `F`.
 //!
-//! PENDIENTE DE VERIFICAR CONTRA VFP REAL: la codificación de fechas, de
-//! fecha-hora y de enteros `I`. El comando `validar-indice` lo comprueba sobre
+//! Las fechas-hora se comprobaron contra claves reales de VFP; quedan
+//! PENDIENTES DE VERIFICAR las fechas y los enteros `I`. El comando `validar-indice` lo comprueba sobre
 //! tablas reales: evalúa la expresión de cada entrada y compara los bytes.
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
@@ -65,15 +65,24 @@ pub fn clave_fecha(f: Option<NaiveDate>) -> [u8; 8] {
     doble_ordenable(f.map_or(0.0, |f| juliano(f) as f64))
 }
 
-/// Clave de una fecha-hora: día juliano más la fracción del día.
-/// EXPERIMENTAL: no verificado contra VFP.
+/// Clave de una fecha-hora, como la calcula VFP 9.
+///
+/// VFP redondea la hora al segundo (guarda a menudo `xx.999` ms) y luego
+/// **multiplica** los segundos totales por `1/86400` en lugar de dividir:
+/// `(J·86400 + s) × (1/86400)`. Ese producto difiere a veces en un ULP de
+/// `J + s/86400`. Comprobado con las 226.057 claves de los cuatro tags `T` de
+/// Sisclin y Sislab (`docs/LECCIONES.md`, 20e).
 pub fn clave_fecha_hora(f: Option<NaiveDateTime>) -> [u8; 8] {
-    let valor = f.map_or(0.0, |f| {
-        let ms =
-            f.num_seconds_from_midnight() as f64 * 1000.0 + (f.nanosecond() / 1_000_000) as f64;
-        juliano(f.date()) as f64 + ms / 86_400_000.0
-    });
-    doble_ordenable(valor)
+    doble_ordenable(f.map_or(0.0, valor_fecha_hora_vfp))
+}
+
+/// `double` con el que VFP indexa una fecha-hora (ver [`clave_fecha_hora`]).
+pub fn valor_fecha_hora_vfp(f: NaiveDateTime) -> f64 {
+    let ms =
+        i64::from(f.num_seconds_from_midnight()) * 1000 + i64::from(f.nanosecond() / 1_000_000);
+    // Segundos desde el día juliano 0: exactos en un f64 (< 2^53).
+    let segundos = juliano(f.date()) * 86_400 + (ms + 500) / 1000;
+    segundos as f64 * (1.0 / 86_400.0)
 }
 
 #[cfg(test)]
@@ -115,6 +124,37 @@ mod pruebas {
         ordenadas.sort();
         assert_eq!(claves, ordenadas);
         assert_eq!(entero_ordenable(1), [0x80, 0, 0, 1]);
+    }
+
+    /// Claves reales de VFP 9 (tags FHF_DV, FH_TUR, FEC_OPE).
+    #[test]
+    fn fecha_hora_como_vfp() {
+        let t = |j: i64, ms: i64| {
+            let f = NaiveDate::from_num_days_from_ce_opt((j - 1_721_425) as i32)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                + chrono::Duration::milliseconds(ms);
+            clave_fecha_hora(Some(f))
+        };
+        let h = |s: &str| -> [u8; 8] {
+            let v: Vec<u8> = s
+                .split(' ')
+                .map(|x| u8::from_str_radix(x, 16).unwrap())
+                .collect();
+            v.try_into().unwrap()
+        };
+        // Un ULP por debajo del double más cercano.
+        assert_eq!(t(2_457_391, 85_492_000), h("C1 42 BF 97 FE A7 A1 F1"));
+        assert_eq!(t(2_457_450, 79_878_000), h("C1 42 BF B5 76 56 78 9A"));
+        // El double más cercano.
+        assert_eq!(
+            doble_desde_clave(&t(2_457_475, 86_340_000)),
+            Some(2_457_475.0 + 86_340.0 / 86_400.0)
+        );
+        // xx.999 ms se indexa como el segundo siguiente.
+        assert_eq!(t(2_461_385, 30_614_999), t(2_461_385, 30_615_000));
+        assert_eq!(clave_fecha_hora(None), doble_ordenable(0.0));
     }
 
     #[test]
