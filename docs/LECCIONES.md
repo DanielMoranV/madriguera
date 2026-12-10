@@ -225,8 +225,20 @@ carpeta de origen forma parte de la identidad
 Los vínculos entre la clínica y el laboratorio no están declarados en ningún
 DBC.
 
-- **Pendiente (fase 2):** relaciones declaradas en un archivo por fuente, además
+- **Pendiente (fase 3):** relaciones declaradas en un archivo por fuente, además
   de las que vengan de un DBC.
+
+### 25. Un archivo abierto puede bloquear el mantenimiento de FoxPro
+
+En Windows, `USE ... EXCLUSIVE`, `PACK` y `REINDEX` necesitan que nadie más
+tenga abierto el archivo. Un proceso de larga duración (un servicio ETL, una
+API) que deja las tablas abiertas puede impedir el mantenimiento nocturno del
+sistema FoxPro.
+
+- **Aplicado:** en Python, `Tabla.cerrar()` y `with madriguera.abrir(...)`;
+  la documentación pide cerrar las tablas que no se usan.
+- **Pendiente:** comprobarlo contra VFP real en la red, y decidir si el
+  servidor de la fase 4 abre y cierra los archivos en cada consulta.
 
 ### 24. Los datos reales no salen de su servidor
 

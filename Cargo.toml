@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/madriguera", "crates/madriguera-cli"]
+members = ["crates/madriguera", "crates/madriguera-cli", "crates/madriguera-py"]
 
 [workspace.package]
 version = "0.1.0"

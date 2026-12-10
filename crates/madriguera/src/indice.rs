@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use crate::cdx::{ArchivoCdx, Control, TagCdx};
 use crate::dbf::{Registro, Tabla, TipoCampo, Valor};
@@ -572,6 +573,18 @@ fn longitud_natural(expresion: &Expresion, tabla: &Tabla) -> usize {
 }
 
 impl Tabla {
+    /// Índice reutilizable entre búsquedas. Si la tabla no tiene CDX no se
+    /// guarda nada, para notar uno que aparezca después.
+    fn indice_compartido(&self) -> Resultado<Option<Arc<Indice>>> {
+        let mut guarda = self.indice.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = guarda.as_ref() {
+            return Ok(Some(Arc::clone(i)));
+        }
+        let nuevo = self.indice()?.map(Arc::new);
+        guarda.clone_from(&nuevo);
+        Ok(nuevo)
+    }
+
     /// Abre el índice estructural (`.cdx`) de la tabla, si tiene.
     pub fn indice(&self) -> Resultado<Option<Indice>> {
         Indice::abrir(self)
@@ -590,7 +603,7 @@ impl Tabla {
     ) -> Resultado<Busqueda> {
         let indice = match modo {
             ModoBusqueda::Recorrido => None,
-            _ => match self.indice() {
+            _ => match self.indice_compartido() {
                 Ok(i) => i,
                 Err(e) if modo == ModoBusqueda::Auto => {
                     return self.buscar_recorriendo(

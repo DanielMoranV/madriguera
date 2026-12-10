@@ -79,7 +79,7 @@ archivos.
 |---|---|---|
 | Librería Rust | Núcleo | **fase 1** |
 | CLI `madriguera` | Diagnóstico, exportación, scripts | **fases 1–2** (`inspeccionar`, `volcar`, `fuentes`, `indices`, `buscar`, `validar-indice`) |
-| Librería Python (PyO3, wheels Windows/Linux) | ETL, FastAPI; resultados en Arrow | pendiente |
+| Librería Python (PyO3, wheels Windows/Linux) | ETL, FastAPI; resultados en Arrow | **fase 3** (`crates/madriguera-py`) |
 | API en C (cdylib + header) | .NET, Go, otros lenguajes | pendiente |
 | Servidor LAN: protocolo PostgreSQL | SQL de lectura desde psql, DBeaver, Power BI, psycopg | pendiente |
 | Servidor LAN: HTTP/JSON | Búsquedas puntuales, estado, salud; más adelante, escritura | pendiente |
@@ -117,8 +117,13 @@ permisos por fuente; TLS recomendado si viajan datos personales.
    `verificar` y validación completa de tags. Quedan para más adelante: tags con
    `FOR` y `UNIQUE` (se listan pero no se usan para buscar), claves con NULL,
    colación `GENERAL`, índices `.IDX` sueltos y CDX no estructurales.
-3. **Consultas y bindings.** Librería Python, proveedor para DataFusion/DuckDB,
-   relaciones del DBC y declaradas.
+3. **Consultas y bindings.**
+   - *Hecho:* librería Python (`madriguera`, rueda abi3 para Python 3.9+ en
+     Windows y Linux): tablas, búsquedas por índice, validación de índices y
+     lectura en Arrow por la interfaz PyCapsule, que pyarrow, Polars y DuckDB
+     leen sin copiar. Lee sin el GIL.
+   - *Pendiente:* relaciones del DBC y declaradas; proveedor de tablas para
+     DataFusion (SQL con filtros que usen los índices).
 4. **Servidor LAN.** Protocolo PostgreSQL y HTTP.
 5. **Escritura en carpeta de pruebas, sin concurrencia.** Alta, cambio y baja
    lógica manteniendo CDX y FPT; validada abriendo las tablas en VFP.

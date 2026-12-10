@@ -9,7 +9,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 
 ## Estado
 
-**Fase 2: índices CDX en lectura.**
+**Fase 3: librería de Python.**
 
 | | |
 |---|---|
@@ -20,7 +20,8 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | Fuentes múltiples | `fuente.tabla`, con separación pruebas/producción |
 | CDX | tags, búsqueda exacta, por prefijo y por rango, verificada contra los datos |
 | CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice` |
-| DBC, SQL, Python, servidor | pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
+| Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas |
+| DBC, SQL, servidor | pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
 
 Las decisiones de diseño salen de un sistema real en producción; están en
 [docs/LECCIONES.md](docs/LECCIONES.md).
@@ -112,6 +113,69 @@ let b = tabla.buscar(
 println!("{} registros por {:?}", b.registros.len(), b.via);
 ```
 
+### Desde Python
+
+La librería se compila como rueda (Python 3.9 o superior, Windows o Linux).
+Con Rust instalado:
+
+```bash
+pip install maturin
+```
+
+```bash
+maturin build --release -m crates/madriguera-py/Cargo.toml -o dist
+```
+
+```bash
+pip install --find-links dist madriguera
+```
+
+El CI también deja las ruedas de Windows y Linux como artefactos de cada
+ejecución.
+
+```python
+from datetime import date
+import madriguera
+
+with madriguera.abrir("/datos/clientes.dbf") as t:
+    print(len(t), t.campos)
+
+    # Búsqueda por índice (o recorrido si no hay tag para el campo).
+    b = t.buscar("NUM_DOC", "0000012345")
+    print(b.via, b.numeros, b.registros)
+
+    # Rangos y prefijos; con tag=True se busca sobre la expresión del tag.
+    t.buscar("FECHA", desde=date(2026, 1, 1), hasta=date(2026, 1, 31))
+    t.buscar("NOMBRE", "GARC", tag=True, prefijo=True)
+
+    # Tabla completa en Arrow: pyarrow, Polars o DuckDB, sin copias.
+    tabla = t.arrow(sin_borrados=True).pyarrow()
+    df = t.arrow(columnas=["NUM_DOC", "FECHA"]).pandas()
+
+# Con fuentes configuradas:
+cfg = madriguera.Configuracion("madriguera.toml")
+facturas = cfg.abrir("sisclin.facturas")
+```
+
+Detalles:
+
+- Los registros son diccionarios con `_recno`, `_deleted` y los campos. NULL
+  y los valores en blanco (fecha, número, lógico, memo) son `None`; un dato
+  que no se puede interpretar es un objeto `Invalido` con los bytes
+  originales.
+- Los números N, F e Y son `Decimal` (en Arrow, `decimal128` exacto;
+  `numericos="float"` para `float64`). Las fechas son `date` y `datetime`.
+- `arrow()` es mucho más rápido que `leer()` para tablas grandes: en una tabla
+  sintética de 218.318 registros, 0,14 s frente a 0,47 s en disco local.
+- La lectura no retiene el GIL: otros hilos siguen trabajando mientras se
+  espera a la red.
+- Las excepciones derivan de `madriguera.MadrigueraError`; `Ocupado` y
+  `ArchivoCambio` indican que hay que reintentar. Un archivo inexistente es
+  `FileNotFoundError`.
+- **Cerrar las tablas** (`with` o `cerrar()`) en procesos de larga duración:
+  en Windows, un archivo abierto impide a FoxPro usarlo en exclusiva (`PACK`,
+  `REINDEX`).
+
 ## Desarrollo
 
 ```bash
@@ -127,3 +191,13 @@ El CI ejecuta formato, clippy y pruebas en Linux y Windows.
 **Las pruebas usan solo tablas sintéticas.** Nunca se suben tablas reales al
 repositorio: `.gitignore` excluye `.dbf`, `.cdx`, `.fpt`, `.dbc` y sus
 variantes.
+
+Pruebas de Python (con un entorno virtual activo):
+
+```bash
+pip install maturin pytest pyarrow
+```
+
+```bash
+cd crates/madriguera-py && maturin develop && pytest
+```

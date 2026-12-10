@@ -174,6 +174,9 @@ pub struct Tabla {
     firma: Firma,
     total: u32,
     diagnostico: Diagnostico,
+    /// Índice abierto en la primera búsqueda. `ArchivoCdx` detecta por sí
+    /// mismo los cambios del archivo, así que se puede reutilizar.
+    pub(crate) indice: std::sync::Mutex<Option<Arc<crate::indice::Indice>>>,
 }
 
 impl std::fmt::Debug for Tabla {
@@ -309,7 +312,13 @@ impl Tabla {
             firma,
             total,
             diagnostico,
+            indice: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Opciones con las que se abrió la tabla.
+    pub fn opciones(&self) -> &OpcionesApertura {
+        &self.opciones
     }
 
     pub fn ruta(&self) -> &Path {

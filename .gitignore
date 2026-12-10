@@ -21,3 +21,11 @@
 
 # Configuración local con rutas reales
 /madriguera.toml
+
+# Python
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+*.so
+*.pyd
+/dist/

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "madriguera"
+description = "Lectura rápida y fiel de tablas Visual FoxPro (DBF, FPT, CDX) desde Python"
+readme = "README.md"
+requires-python = ">=3.9"
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Database",
+]
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=14"]
+pruebas = ["pytest>=7", "pyarrow>=14"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "madriguera._madriguera"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
