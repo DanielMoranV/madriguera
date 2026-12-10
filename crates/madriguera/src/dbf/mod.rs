@@ -12,4 +12,5 @@ pub use tabla::{
     ConteoRegistros, Diagnostico, Esquema, OpcionesApertura, Recorrido, Recorte, Registro, Tabla,
     BANDERA_ACTIVO, BANDERA_BORRADO, MARCA_EOF,
 };
+pub(crate) use valor::hex as valor_hex;
 pub use valor::Valor;

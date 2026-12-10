@@ -4,9 +4,9 @@
 //! en disco local o en una carpeta compartida de la red local, desde Windows
 //! o Linux.
 //!
-//! Estado: fase 1, lectura de tablas DBF y memos FPT/DBT, y configuración
-//! de varias fuentes. Los índices CDX llegan en la fase siguiente. Ver
-//! `docs/DISENO.md`.
+//! Estado: lectura de tablas DBF, memos FPT/DBT e índices CDX (búsqueda
+//! exacta, por rango y por prefijo, verificada contra los datos), y
+//! configuración de varias fuentes. Ver `docs/DISENO.md`.
 //!
 //! ```no_run
 //! use madriguera::Tabla;
@@ -19,14 +19,19 @@
 //! # Ok::<(), madriguera::Error>(())
 //! ```
 
+pub mod cdx;
 pub mod codepage;
 pub mod dbf;
 pub mod error;
 pub mod es;
+pub mod expr;
 pub mod fuentes;
+pub mod indice;
 pub mod memo;
 
+pub use cdx::Control;
 pub use codepage::Codepage;
 pub use dbf::{OpcionesApertura, Registro, Tabla, Valor};
 pub use error::{Error, Resultado};
 pub use fuentes::Configuracion;
+pub use indice::{Busqueda, Criterio, Indice, ModoBusqueda, Sobre, Via};

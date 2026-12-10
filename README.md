@@ -9,7 +9,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 
 ## Estado
 
-**Fase 1: lectura de tablas.**
+**Fase 2: índices CDX en lectura.**
 
 | | |
 |---|---|
@@ -18,8 +18,9 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | Memos | FPT y DBT |
 | Codepages | marca de cabecera o por omisión de la fuente (cp1252, cp850, cp437…) |
 | Fuentes múltiples | `fuente.tabla`, con separación pruebas/producción |
-| CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes` |
-| CDX, DBC, SQL, Python, servidor | pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
+| CDX | tags, búsqueda exacta, por prefijo y por rango, verificada contra los datos |
+| CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice` |
+| DBC, SQL, Python, servidor | pendientes — ver [docs/DISENO.md](docs/DISENO.md) |
 
 Las decisiones de diseño salen de un sistema real en producción; están en
 [docs/LECCIONES.md](docs/LECCIONES.md).
@@ -52,6 +53,38 @@ Con varias fuentes, copiar `madriguera.ejemplo.toml` como `madriguera.toml`:
 
 `volcar` en JSONL añade `_recno` (número de registro físico) y `_deleted`.
 
+### Índices
+
+```bash
+./target/release/madriguera indices /ruta/a/clientes.dbf
+```
+
+```bash
+./target/release/madriguera buscar /ruta/a/clientes.dbf num_doc 0000012345
+```
+
+```bash
+./target/release/madriguera buscar /ruta/a/clientes.dbf nombre GARC --tag --prefijo
+```
+
+```bash
+./target/release/madriguera buscar /ruta/a/facturas.dbf fecha 2026-01-01 --hasta 2026-01-31
+```
+
+```bash
+./target/release/madriguera validar-indice /ruta/a/clientes.dbf
+```
+
+`buscar` usa el índice si hay un tag para ese campo (o el tag indicado con
+`--tag`) y comprueba cada registro encontrado; si el índice no sirve, recorre
+la tabla. En stderr indica cómo se resolvió y cuánto tardó. `--modo verificar`
+hace las dos cosas y falla si no coinciden. Los textos se comparan como en el
+índice: distinguen mayúsculas y se rellenan con espacios.
+
+`validar-indice` compara cada entrada de cada tag con los datos. Es la forma de
+comprobar que Madriguera interpreta bien los índices de una instalación
+concreta antes de confiar en ellos.
+
 ### Como librería
 
 ```rust
@@ -68,6 +101,15 @@ for registro in tabla.recorrer().sin_borrados() {
 
 let cfg = Configuracion::cargar("madriguera.toml")?;
 let otra = cfg.abrir("ventas.facturas")?;
+
+// Búsqueda por índice, con recorrido completo si el índice no sirve.
+use madriguera::{Criterio, ModoBusqueda, Sobre};
+let b = tabla.buscar(
+    Sobre::Campo("NUM_DOC"),
+    &Criterio::Igual(Valor::Texto("0000012345".into())),
+    ModoBusqueda::Auto,
+)?;
+println!("{} registros por {:?}", b.registros.len(), b.via);
 ```
 
 ## Desarrollo

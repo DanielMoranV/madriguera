@@ -9,6 +9,7 @@ use rust_decimal::Decimal;
 
 use super::cabecera::{Cabecera, Campo, ErrorCabecera, TipoCampo};
 use super::valor::Valor;
+use crate::cdx::Control;
 use crate::codepage::Codepage;
 use crate::error::{Error, Resultado};
 use crate::es::{resolver_hermano, Archivo, Firma, Origen};
@@ -372,6 +373,14 @@ impl Tabla {
     /// lectura para minimizar viajes por la red. Devuelve los registros
     /// ordenados por número y sin duplicados.
     pub fn registros(&self, numeros: &[u32]) -> Resultado<Vec<Registro>> {
+        self.crudos(numeros)?
+            .iter()
+            .map(|(n, bytes)| self.decodificar(*n, bytes))
+            .collect()
+    }
+
+    /// Como [`Tabla::registros`], pero devuelve los bytes sin decodificar.
+    pub fn crudos(&self, numeros: &[u32]) -> Resultado<Vec<(u32, Vec<u8>)>> {
         let mut nums: Vec<u32> = numeros.to_vec();
         nums.sort_unstable();
         nums.dedup();
@@ -392,11 +401,34 @@ impl Tabla {
             let mut buf = vec![0u8; cantidad * lr];
             self.origen.leer_exacto(self.offset(inicio), &mut buf)?;
             for (k, trozo) in buf.chunks_exact(lr).enumerate() {
-                resultado.push(self.decodificar(inicio + k as u32, trozo)?);
+                resultado.push((inicio + k as u32, trozo.to_vec()));
             }
             i = j;
         }
         Ok(resultado)
+    }
+
+    /// Recorre los bytes crudos de todos los registros, en orden físico.
+    pub fn recorrer_crudo(
+        &self,
+        visitar: &mut dyn FnMut(u32, &[u8]) -> Resultado<Control>,
+    ) -> Resultado<()> {
+        let lr = self.cabecera.longitud_registro;
+        let por_lectura = (BYTES_POR_LECTURA / lr).max(1) as u32;
+        let mut buf = Vec::new();
+        let mut siguiente = 1u32;
+        while siguiente <= self.total {
+            let cantidad = por_lectura.min(self.total - siguiente + 1);
+            buf.resize(cantidad as usize * lr, 0);
+            self.origen.leer_exacto(self.offset(siguiente), &mut buf)?;
+            for (k, trozo) in buf.chunks_exact(lr).enumerate() {
+                if visitar(siguiente + k as u32, trozo)? == Control::Parar {
+                    return Ok(());
+                }
+            }
+            siguiente += cantidad;
+        }
+        Ok(())
     }
 
     /// Recorre la tabla en orden físico.

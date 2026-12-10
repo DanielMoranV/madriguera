@@ -441,9 +441,11 @@ dependencies = [
 name = "madriguera-cli"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "clap",
  "csv",
  "madriguera",
+ "rust_decimal",
  "serde_json",
 ]
 

@@ -78,7 +78,7 @@ archivos.
 | Forma | Para qué | Estado |
 |---|---|---|
 | Librería Rust | Núcleo | **fase 1** |
-| CLI `madriguera` | Diagnóstico, exportación, scripts | **fase 1** (`inspeccionar`, `volcar`, `fuentes`) |
+| CLI `madriguera` | Diagnóstico, exportación, scripts | **fases 1–2** (`inspeccionar`, `volcar`, `fuentes`, `indices`, `buscar`, `validar-indice`) |
 | Librería Python (PyO3, wheels Windows/Linux) | ETL, FastAPI; resultados en Arrow | pendiente |
 | API en C (cdylib + header) | .NET, Go, otros lenguajes | pendiente |
 | Servidor LAN: protocolo PostgreSQL | SQL de lectura desde psql, DBeaver, Power BI, psycopg | pendiente |
@@ -108,12 +108,15 @@ permisos por fuente; TLS recomendado si viajan datos personales.
 
 ## Fases
 
-1. **Lectura de tablas** — *en curso*. DBF, FPT/DBT, codepages, `_NullFlags`,
+1. **Lectura de tablas** — *hecha*. DBF, FPT/DBT, codepages, `_NullFlags`,
    diagnóstico, fuentes múltiples, CLI. CI en Windows y Linux.
-2. **Índices CDX en lectura.** Claves de carácter, numéricas, de fecha y enteras;
-   búsqueda exacta, por prefijo y por rango; tags descendentes; colaciones;
-   evaluador de expresiones con las funciones que aparezcan en los tags reales;
-   modo `verificar` contra recorrido completo.
+2. **Índices CDX en lectura** — *hecha, pendiente de validar con datos reales*.
+   Claves de carácter, numéricas y de fecha; búsqueda exacta, por prefijo y por
+   rango; tags descendentes; evaluador de expresiones (UPPER, STR, DTOS, PADL,
+   BINTOC, IIF…); toda clave encontrada se comprueba contra el registro; modo
+   `verificar` y validación completa de tags. Quedan para más adelante: tags con
+   `FOR` y `UNIQUE` (se listan pero no se usan para buscar), claves con NULL,
+   colación `GENERAL`, índices `.IDX` sueltos y CDX no estructurales.
 3. **Consultas y bindings.** Librería Python, proveedor para DataFusion/DuckDB,
    relaciones del DBC y declaradas.
 4. **Servidor LAN.** Protocolo PostgreSQL y HTTP.

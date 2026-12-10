@@ -95,19 +95,108 @@ impl Codepage {
     /// Decodifica bytes a texto. Nunca falla: los bytes que no existen en la
     /// codepage se sustituyen por U+FFFD.
     pub fn decodificar(self, bytes: &[u8]) -> String {
+        if let Some(tabla) = self.tabla_oem_decodificar() {
+            return oem_cp::decode_string_complete_table(bytes, tabla);
+        }
+        self.codificacion_web()
+            .decode_without_bom_handling(bytes)
+            .0
+            .into_owned()
+    }
+
+    /// Codifica texto en la codepage. `None` si algún carácter no existe en
+    /// ella (no se sustituye: una clave de búsqueda alterada encontraría otra
+    /// cosa).
+    pub fn codificar(self, texto: &str) -> Option<Vec<u8>> {
+        if let Some(tabla) = self.tabla_oem_codificar() {
+            return oem_cp::encode_string_checked(texto, tabla);
+        }
+        let (bytes, _, con_errores) = self.codificacion_web().encode(texto);
+        (!con_errores).then(|| bytes.into_owned())
+    }
+
+    /// La codepage usa un byte por carácter.
+    pub fn es_de_un_byte(self) -> bool {
+        !matches!(
+            self,
+            Codepage::ShiftJis | Codepage::Gbk | Codepage::EucKr | Codepage::Big5
+        )
+    }
+
+    /// `UPPER()` sobre bytes: conserva la longitud. Un carácter cuya mayúscula
+    /// no existe en la codepage (o no es un solo carácter) queda igual. En
+    /// codepages de varios bytes solo se convierten las letras ASCII.
+    pub fn mayusculas(self, bytes: &[u8]) -> Vec<u8> {
+        self.convertir_caso(bytes, true)
+    }
+
+    /// `LOWER()` sobre bytes; mismas reglas que [`Codepage::mayusculas`].
+    pub fn minusculas(self, bytes: &[u8]) -> Vec<u8> {
+        self.convertir_caso(bytes, false)
+    }
+
+    fn convertir_caso(self, bytes: &[u8], mayus: bool) -> Vec<u8> {
+        if !self.es_de_un_byte() {
+            return if mayus {
+                bytes.to_ascii_uppercase()
+            } else {
+                bytes.to_ascii_lowercase()
+            };
+        }
+        bytes
+            .iter()
+            .map(|&b| {
+                if b < 0x80 {
+                    return if mayus {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b.to_ascii_lowercase()
+                    };
+                }
+                let c = self.decodificar(&[b]);
+                let convertido: String = if mayus {
+                    c.to_uppercase()
+                } else {
+                    c.to_lowercase()
+                };
+                if convertido.chars().count() != 1 {
+                    return b;
+                }
+                match self.codificar(&convertido) {
+                    Some(v) if v.len() == 1 => v[0],
+                    _ => b,
+                }
+            })
+            .collect()
+    }
+
+    fn tabla_oem_decodificar(self) -> Option<&'static [char; 128]> {
         use Codepage::*;
-        let tabla_oem = match self {
+        match self {
             Cp437 => Some(&tablas::DECODING_TABLE_CP437),
             Cp737 => Some(&tablas::DECODING_TABLE_CP737),
             Cp850 => Some(&tablas::DECODING_TABLE_CP850),
             Cp852 => Some(&tablas::DECODING_TABLE_CP852),
             Cp865 => Some(&tablas::DECODING_TABLE_CP865),
             _ => None,
-        };
-        if let Some(tabla) = tabla_oem {
-            return oem_cp::decode_string_complete_table(bytes, tabla);
         }
-        let codificacion = match self {
+    }
+
+    fn tabla_oem_codificar(self) -> Option<&'static oem_cp::OEMCPHashMap<char, u8>> {
+        use Codepage::*;
+        match self {
+            Cp437 => Some(&tablas::ENCODING_TABLE_CP437),
+            Cp737 => Some(&tablas::ENCODING_TABLE_CP737),
+            Cp850 => Some(&tablas::ENCODING_TABLE_CP850),
+            Cp852 => Some(&tablas::ENCODING_TABLE_CP852),
+            Cp865 => Some(&tablas::ENCODING_TABLE_CP865),
+            _ => None,
+        }
+    }
+
+    fn codificacion_web(self) -> &'static encoding_rs::Encoding {
+        use Codepage::*;
+        match self {
             Cp866 => encoding_rs::IBM866,
             Windows874 => encoding_rs::WINDOWS_874,
             Windows1250 => encoding_rs::WINDOWS_1250,
@@ -121,12 +210,9 @@ impl Codepage {
             Gbk => encoding_rs::GBK,
             EucKr => encoding_rs::EUC_KR,
             Big5 => encoding_rs::BIG5,
-            Cp437 | Cp737 | Cp850 | Cp852 | Cp865 => unreachable!("tratadas arriba"),
-        };
-        codificacion
-            .decode_without_bom_handling(bytes)
-            .0
-            .into_owned()
+            // Las OEM usan las tablas de oem_cp; esta rama no se alcanza.
+            Cp437 | Cp737 | Cp850 | Cp852 | Cp865 => encoding_rs::WINDOWS_1252,
+        }
     }
 
     fn nombre(self) -> &'static str {
@@ -225,5 +311,34 @@ mod pruebas {
         );
         assert_eq!("850".parse::<Codepage>().unwrap(), Codepage::Cp850);
         assert!("klingon".parse::<Codepage>().is_err());
+    }
+}
+
+#[cfg(test)]
+mod pruebas_codificar {
+    use super::*;
+
+    #[test]
+    fn codificar_ida_y_vuelta() {
+        for cp in [Codepage::Windows1252, Codepage::Cp850, Codepage::Cp437] {
+            let b = cp.codificar("Peña Ñandú").unwrap();
+            assert_eq!(b.len(), 10, "{cp}");
+            assert_eq!(cp.decodificar(&b), "Peña Ñandú");
+        }
+        assert_eq!(Codepage::Windows1252.codificar("ñ").unwrap(), [0xF1]);
+        assert_eq!(Codepage::Cp850.codificar("ñ").unwrap(), [0xA4]);
+        // Un carácter que no existe en la página no se puede codificar.
+        assert!(Codepage::Windows1252.codificar("日").is_none());
+    }
+
+    #[test]
+    fn mayusculas_conservan_longitud() {
+        let cp = Codepage::Windows1252;
+        let b = cp.codificar("peña ß").unwrap();
+        let m = cp.mayusculas(&b);
+        assert_eq!(m.len(), b.len());
+        // ß no tiene mayúscula de un carácter: se queda igual.
+        assert_eq!(cp.decodificar(&m), "PEÑA ß");
+        assert_eq!(cp.decodificar(&cp.minusculas(&m)), "peña ß");
     }
 }

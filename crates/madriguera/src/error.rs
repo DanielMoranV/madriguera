@@ -59,6 +59,27 @@ pub enum Error {
     #[error("registro {numero} fuera de rango (la tabla tiene {total})")]
     RegistroFueraDeRango { numero: u32, total: u32 },
 
+    /// La estructura del índice no tiene sentido (página fuera del archivo,
+    /// compresión imposible, ciclo en el árbol...). El índice no se usa.
+    #[error("{ruta}: índice CDX inválido: {motivo}")]
+    IndiceInvalido { ruta: PathBuf, motivo: String },
+
+    /// El índice es legible pero no corresponde a los datos: una entrada
+    /// apunta a un registro cuya clave no coincide. Puede ser un índice
+    /// desactualizado o corrupto, o una colación/codificación que el motor
+    /// aún no reproduce. Nunca se devuelven resultados en este caso.
+    #[error("{ruta}: el índice no coincide con los datos: {motivo}")]
+    IndiceInconsistente { ruta: PathBuf, motivo: String },
+
+    /// La expresión de un índice o filtro usa algo que el evaluador no
+    /// soporta todavía.
+    #[error("expresión no soportada {expresion:?}: {motivo}")]
+    ExpresionNoSoportada { expresion: String, motivo: String },
+
+    /// Petición de búsqueda imposible (campo inexistente, tipo incompatible...).
+    #[error("búsqueda no válida: {0}")]
+    BusquedaInvalida(String),
+
     #[error("codepage no soportada: {0}")]
     CodepageNoSoportada(String),
 

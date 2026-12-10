@@ -11,9 +11,11 @@ name = "madriguera"
 path = "src/main.rs"
 
 [dependencies]
+chrono = "0.4.45"
 clap = { version = "4.5.61", features = ["derive"] }
 csv = "1.4.0"
 madriguera = { path = "../madriguera" }
+rust_decimal = "1.43.0"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
 [lints]

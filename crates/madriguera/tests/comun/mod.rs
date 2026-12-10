@@ -224,3 +224,5 @@ pub fn fecha_hora(juliano: i32, ms: i32) -> Vec<u8> {
     v.extend_from_slice(&ms.to_le_bytes());
     v
 }
+
+pub mod cdx;

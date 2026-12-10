@@ -96,14 +96,30 @@ extractor cae entonces al recorrido completo. Además comprueba que el registro
 encontrado contiene la clave buscada (`app/core/etl/cdx_reader.py`,
 `extract_table_by_cdx_ids` en `app/core/etl/extractor.py`).
 
-- **Pendiente (fase 2):** mismo diseño en Madriguera.
+- **Aplicado:** `cdx::ArchivoCdx` valida cada página (atributos, conteos,
+  anchos de bits, offsets, profundidad, ciclos entre hermanas) y devuelve
+  `Error::IndiceInvalido` ante cualquier anomalía. `indice::Indice::buscar`
+  recalcula la clave de cada registro encontrado con el evaluador de
+  expresiones y, si no coincide, devuelve `Error::IndiceInconsistente`. En modo
+  `Auto`, `Tabla::buscar` cae al recorrido completo e informa del motivo en
+  `Via::Recorrido`. Si el CDX cambia durante una búsqueda, `Error::ArchivoCambio`
+  (no se cae al recorrido: se debe reintentar).
+- **Pendiente de verificar contra datos reales:** las codificaciones de claves
+  numéricas, de fecha, de fecha y hora y de campos `I`, el orden del texto de
+  la expresión y el filtro `FOR`, y la colación (solo `MACHINE`; con `GENERAL`
+  la verificación detecta la diferencia). Se comprueba con
+  `madriguera validar-indice`.
 
 ### 10. Modo sombra
 
 `SISLAB_CDX_READ_MODE = shadow` ejecuta la búsqueda por índice y el recorrido
 completo y compara resultados (`app/config.py`).
 
-- **Pendiente (fase 2):** modo `verificar` incorporado en el motor.
+- **Aplicado:** `ModoBusqueda::Verificar` (`buscar --modo verificar`) compara
+  los registros del índice con los del recorrido y falla si difieren; además
+  `Indice::validar` (`madriguera validar-indice`) compara cada entrada de un tag
+  con los datos y lista claves distintas, desorden, entradas fuera de la tabla,
+  repetidas y registros sin entrada.
 
 ### 11. Qué campos se pueden escribir en una tabla con CDX
 
