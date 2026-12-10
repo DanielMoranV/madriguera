@@ -334,13 +334,33 @@ reales la mitad de los valores `T` terminan en 999. La fórmula
   al escribir. Las búsquedas por esos tags, que antes no encontraban nada por
   índice, ahora sí.
 
+### 20i. Un alta de VFP, byte a byte
+
+- **Qué se vio** (`docs/vfp/5c_altas.prg`, 40 altas de seis formas): un campo
+  que no se da queda en blanco como en 20c (espacios en `C N F D L`, ceros en
+  `I B Y T`, puntero de memo a 0) y, con `SET NULL OFF`, no es NULL aunque lo
+  admita. El registro se escribe en `cabecera + n × longitud` seguido de un
+  `0x1A`, aunque la tabla vacía no lo tuviera. En la cabecera cambian el
+  contador (bytes 4–7) y, en el descriptor del autoincremental, el siguiente
+  valor (bytes 19–22): el registro toma el valor que había y la cabecera
+  suma el paso. Un tag sobre un campo que admite NULL (opción `0x02`) guarda
+  claves con un byte más: `0x80` y la clave normal, o todo ceros si es NULL.
+- **Aplicado:** `Escritor::agregar` y la clave con marca de NULL, también al
+  leer y al validar. `Tabla::refrescar` no relee la cabecera: el alta lee el
+  contador y el autoincremental del archivo.
+- **Cuidado al anotar experimentos:** `B(2)` solo muestra 2 decimales; VFP
+  guarda el double entero. Para repetir un experimento, el valor sale del DBF
+  de VFP, no de su `STR()`.
+
 ### 20. Lo que falta comprobar
 
 - Que los rangos que bloquea el escritor sean **los mismos** que bloquea
   FoxPro. Si no lo son, los bloqueos no se excluyen entre sí.
 - Escribir mientras FoxPro tiene la tabla abierta.
 - El formato de `V`/`Q` (no hay campos de esos tipos en las tablas reales).
-- Tags `FOR`, `UNIQUE` y descendentes al escribir: siguen bloqueados.
+- Tags `FOR`, `UNIQUE` y descendentes al escribir: siguen bloqueados (también
+  las altas en sus tablas).
+- El blanco de `G`, `W`, `V` y `Q` en un alta: esas tablas no admiten altas.
 
 ## Operación
 

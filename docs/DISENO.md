@@ -31,11 +31,11 @@ fuentes    varias carpetas o DBC con nombre, validación pruebas/producción
 expr       parser y evaluador de expresiones VFP (claves de índice, filtros)
 cdx        búsqueda exacta, por prefijo y por rango
 dbc        lectura mínima: objetos y propiedades (triggers, reglas)
-escritura  cambios de campos y memos, baja y recuperación (fases 5a–5c)
-cdx        mantenimiento al cambiar claves (fase 5c)
+escritura  altas, cambios de campos y memos, baja y recuperación (fases 5a–5c)
+cdx        mantenimiento al cambiar claves y en altas (fase 5c)
 ---------- pendientes ----------
 colacion   GENERAL y otras
-cdx        altas
+cdx        tags FOR, UNIQUE y descendentes
 dbc        nombres largos y relaciones del contenedor
 bloqueo    protocolo de bloqueo compatible con VFP (LockFileEx / fcntl)
 ```
@@ -174,7 +174,19 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      sobre seis tags (carácter candidato, `UPPER()`, numérico, `DTOS()+`,
      fecha-hora y entero); el DBF es idéntico al de VFP y el CDX también,
      salvo la cola de los nodos interiores.
-   - *5c, altas:* pendiente.
+   - *5c, altas:* `Escritor::agregar` y `madriguera agregar`. Los campos que
+     no se dan quedan en blanco como en VFP con `SET NULL OFF`; los
+     autoincrementales toman el siguiente valor y avanzan el de la cabecera;
+     la clave entra en todos los tags (en uno que admite NULL, con su byte de
+     marca). Orden: memos, `fsync`, registro y `0x1A`, `fsync`, cabecera
+     (autoincrementales, fecha y contador), `fsync`, CDX. Se rechaza si algún
+     tag no se mantiene, si el DBC tiene trigger de insert o reglas, si falta
+     un campo con valor por omisión en el DBC, si hay campos general, blob,
+     `V` o `Q`, o si el archivo no termina donde dice la cabecera.
+     Experimento `docs/vfp/5c_altas.prg` (40 altas de seis formas sobre una
+     tabla con todos los tipos, NULL, autoincremental, memos y cinco tags) y
+     `docs/vfp/5c_altas.py`, que las repite: el DBF, el CDX y el FPT son
+     idénticos a los de VFP en los 40 pasos.
 6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP,
    comprobados contra VFP real.
 

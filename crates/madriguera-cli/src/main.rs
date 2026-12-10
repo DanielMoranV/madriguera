@@ -145,6 +145,23 @@ enum Comando {
         #[command(flatten)]
         aplicar: Aplicar,
     },
+    /// Añade un registro (INSERT). Sin --aplicar solo simula.
+    ///
+    /// Los campos que no se dan quedan en blanco (no NULL, como VFP con SET
+    /// NULL OFF); los autoincrementales toman el siguiente valor. Los valores,
+    /// como en `cambiar`.
+    Agregar {
+        tabla: String,
+        /// CAMPO=valor; se puede repetir. Sin ninguno, un registro en blanco
+        /// (APPEND BLANK).
+        #[arg(long = "poner", value_name = "CAMPO=VALOR")]
+        poner: Vec<String>,
+        /// CAMPO=ruta: el contenido de un archivo para un memo.
+        #[arg(long = "poner-archivo", value_name = "CAMPO=RUTA")]
+        poner_archivo: Vec<String>,
+        #[command(flatten)]
+        aplicar: Aplicar,
+    },
     /// Baja lógica de un registro (DELETE). Sin --aplicar solo simula.
     Borrar {
         tabla: String,
@@ -402,6 +419,25 @@ fn ejecutar(cli: Cli) -> Res<()> {
                 &aplicar,
             )?;
         }
+        Comando::Agregar {
+            tabla,
+            mut poner,
+            poner_archivo,
+            aplicar,
+        } => {
+            for p in poner_archivo {
+                let (c, ruta) = partir_asignacion(&p)?;
+                poner.push(format!("{c}={PREFIJO_ARCHIVO}{ruta}"));
+            }
+            let ruta_config = ruta_config(cli.config.as_deref());
+            agregar(
+                &tabla,
+                config.as_ref(),
+                ruta_config.as_deref(),
+                &poner,
+                &aplicar,
+            )?;
+        }
         Comando::Borrar {
             tabla,
             localizar,
@@ -483,6 +519,8 @@ fn mostrar_escribible(e: &Escritor, json: bool) -> Res<()> {
             "tabla": e.tabla().ruta().display().to_string(),
             "cambios": e.bloqueo_cambios().map_or(json!(true), |m| json!({"no": m})),
             "bajas": e.bloqueo_bajas().map_or(json!(true), |m| json!({"no": m})),
+            "altas": e.bloqueo_altas().map_or(json!(true), |m| json!({"no": m})),
+            "obligatorios_alta": e.obligatorios_alta(),
             "campos_libres": if e.bloqueo_cambios().is_some() { json!([]) } else { json!(libres) },
             "campos_bloqueados": bloqueados,
         });
@@ -501,6 +539,13 @@ fn mostrar_escribible(e: &Escritor, json: bool) -> Res<()> {
     match e.bloqueo_bajas() {
         None => println!("bajas/recall     sí"),
         Some(m) => println!("bajas/recall     no: {m}"),
+    }
+    match e.bloqueo_altas() {
+        None => println!("altas            sí"),
+        Some(m) => println!("altas            no: {m}"),
+    }
+    for (c, m) in e.obligatorios_alta() {
+        println!("  un alta debe dar {c}: {m}");
     }
     if e.bloqueo_cambios().is_none() {
         println!();
@@ -670,7 +715,18 @@ fn escribir(
     let informe = informe_cambio(tabla, op, &cambio, aplicar.aplicar);
     println!("{}", serde_json::to_string_pretty(&informe)?);
 
-    if cambio.escrito {
+    auditar(informe, cambio.escrito, aplicar, ruta_config)
+}
+
+/// Añade la línea de auditoría de una escritura hecha, o dice que no se
+/// escribió nada.
+fn auditar(
+    informe: Value,
+    escrito: bool,
+    aplicar: &Aplicar,
+    ruta_config: Option<&Path>,
+) -> Res<()> {
+    if escrito {
         let ruta = match &aplicar.auditoria {
             Some(r) => r.clone(),
             None => ruta_config
@@ -703,6 +759,49 @@ fn escribir(
         eprintln!("simulación: no se escribió nada (usar --aplicar)");
     }
     Ok(())
+}
+
+fn agregar(
+    tabla: &str,
+    config: Option<&Configuracion>,
+    ruta_config: Option<&Path>,
+    poner: &[String],
+    aplicar: &Aplicar,
+) -> Res<()> {
+    let mut e = abrir_escritura(tabla, config)?;
+    if let Some(m) = e.bloqueo_altas() {
+        return Err(format!("{tabla}: no se pueden añadir registros: {m}").into());
+    }
+    let mut campos: Vec<(String, Valor)> = Vec::new();
+    for p in poner {
+        let (c, v) = partir_asignacion(p)?;
+        campos.push((c.to_string(), valor_para(e.tabla(), c, v)?));
+    }
+    let pares: Vec<(&str, Valor)> = campos
+        .iter()
+        .map(|(c, v)| (c.as_str(), v.clone()))
+        .collect();
+    let ejecucion = if aplicar.aplicar {
+        Ejecucion::Aplicar
+    } else {
+        Ejecucion::Simular
+    };
+    let alta = e.agregar(&pares, ejecucion)?;
+    let valores: Map<String, Value> = alta
+        .registro
+        .pares()
+        .map(|(c, v)| (c.to_string(), json!(v)))
+        .collect();
+    let informe = json!({
+        "tabla": tabla,
+        "operacion": "agregar",
+        "recno": alta.numero,
+        "aplicar": aplicar.aplicar,
+        "escrito": alta.escrito,
+        "valores": valores,
+    });
+    println!("{}", serde_json::to_string_pretty(&informe)?);
+    auditar(informe, alta.escrito, aplicar, ruta_config)
 }
 
 fn informe_cambio(tabla: &str, op: Operacion, c: &Cambio, aplicar: bool) -> Value {

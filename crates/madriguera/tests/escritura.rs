@@ -1070,3 +1070,147 @@ fn fecha_hora_como_vfp_ida_y_vuelta() {
         Some(&Valor::FechaHora(hora))
     );
 }
+
+// ----------------------------------------------------------------- altas
+
+fn sin_permiso_alta(r: Result<madriguera::Alta, Error>) -> String {
+    match r {
+        Err(Error::EscrituraNoPermitida { motivo, .. }) => motivo,
+        otro => panic!("se esperaba EscrituraNoPermitida: {otro:?}"),
+    }
+}
+
+#[test]
+fn alta_entra_en_todos_los_tags() {
+    let e = Entorno::nuevo();
+    let mut doc = tag_doc();
+    doc.opciones |= 0x04; // CANDIDATE
+    let ruta = tabla_con_indice(&e.carpeta(), vec![doc, tag_nombre()]);
+    let cdx = e.carpeta().join("docs.cdx");
+    let (dbf0, cdx0) = (std::fs::read(&ruta).unwrap(), std::fs::read(&cdx).unwrap());
+    let mut w = e.abrir("docs");
+    assert_eq!(w.bloqueo_altas(), None);
+
+    let campos = [("NUM_DOC", texto("D00006")), ("NOMBRE", texto("bea"))];
+    let a = w.agregar(&campos, Ejecucion::Simular).unwrap();
+    assert_eq!((a.numero, a.escrito), (6, false));
+    assert_eq!(a.registro.valor("NOMBRE"), Some(&texto("bea")));
+    assert_eq!(std::fs::read(&ruta).unwrap(), dbf0);
+    assert_eq!(std::fs::read(&cdx).unwrap(), cdx0);
+
+    // El candidato no admite una clave repetida, tampoco la de un borrado.
+    for otro in ["D00002", "D00003"] {
+        let r = w.agregar(&[("NUM_DOC", texto(otro))], Ejecucion::Aplicar);
+        assert!(matches!(r, Err(Error::ValorNoValido { .. })), "{r:?}");
+    }
+    assert_eq!(std::fs::read(&ruta).unwrap(), dbf0);
+    assert_eq!(std::fs::read(&cdx).unwrap(), cdx0);
+
+    assert!(w.agregar(&campos, Ejecucion::Aplicar).unwrap().escrito);
+    let dbf = std::fs::read(&ruta).unwrap();
+    let t = Tabla::abrir(&ruta).unwrap();
+    let (hl, rl) = (
+        t.cabecera().longitud_cabecera,
+        t.cabecera().longitud_registro,
+    );
+    assert_eq!(t.cabecera().registros_cabecera, 6);
+    assert_eq!(dbf.len(), hl + 6 * rl + 1);
+    assert_eq!(dbf[dbf.len() - 1], 0x1A);
+    // Lo anterior no cambia salvo la cabecera (fecha y contador).
+    assert!(bytes_distintos(&dbf0[..hl + 5 * rl], &dbf[..hl + 5 * rl])
+        .iter()
+        .all(|&i| (1..8).contains(&i)));
+    // Los campos que no se dan, en blanco como VFP.
+    let esperado = format!(" D00006{:<10}{}", "bea", " ".repeat(17));
+    assert_eq!(&dbf[hl + 5 * rl..hl + 6 * rl], esperado.as_bytes());
+    assert!(indice_correcto(&t));
+    let doc: Vec<u32> = claves(&t, "NUM_DOC").iter().map(|e| e.1).collect();
+    assert_eq!(doc, [1, 2, 3, 4, 5, 6]);
+    let nom: Vec<u32> = claves(&t, "NOMBRE").iter().map(|e| e.1).collect();
+    assert_eq!(nom, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(claves(&t, "NOMBRE")[5].0, b"BEA       D00006");
+}
+
+#[test]
+fn alta_en_blanco_con_autoincremental_y_nulos() {
+    let e = Entorno::nuevo();
+    let mut c = ConstructorDbf::vfp()
+        .campo_flags("ID", b'I', 4, 0, 0x0C)
+        .campo("N", b'N', 5, 1)
+        .campo("B", b'B', 8, 2)
+        .campo("Y", b'Y', 8, 4)
+        .campo("T", b'T', 8, 0)
+        .campo("L", b'L', 1, 0)
+        .campo_flags("CN", b'C', 3, 0, 0x02)
+        .campo_flags("_NullFlags", b'0', 1, 0, 0x05);
+    // Sin el 0x1A final, como una tabla recién creada por VFP.
+    c.eof_final = false;
+    let ruta = c.escribir(&e.carpeta(), "auto.dbf");
+    // Siguiente valor 100, paso 5.
+    let mut b = std::fs::read(&ruta).unwrap();
+    b[32 + 19..32 + 24].copy_from_slice(&[100, 0, 0, 0, 5]);
+    std::fs::write(&ruta, &b).unwrap();
+
+    let mut w = e.abrir("auto");
+    assert_eq!(w.bloqueo_altas(), None);
+    let m = sin_permiso_alta(w.agregar(&[("ID", Valor::Entero(1))], Ejecucion::Aplicar));
+    assert!(m.contains("autoincremental"), "{m}");
+    assert_eq!(w.agregar(&[], Ejecucion::Aplicar).unwrap().numero, 1);
+    let a = w
+        .agregar(&[("CN", Valor::Nulo)], Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(a.registro.valor("ID"), Some(&Valor::Entero(105)));
+
+    let dbf = std::fs::read(&ruta).unwrap();
+    let t = Tabla::abrir(&ruta).unwrap();
+    let (hl, rl) = (
+        t.cabecera().longitud_cabecera,
+        t.cabecera().longitud_registro,
+    );
+    assert_eq!(dbf.len(), hl + 2 * rl + 1);
+    assert_eq!(&dbf[32 + 19..32 + 24], &[110, 0, 0, 0, 5]);
+    let mut blanco = vec![b' '];
+    blanco.extend([100, 0, 0, 0]);
+    blanco.extend(b"     ");
+    blanco.extend([0; 16]); // B, Y
+    blanco.extend([0; 8]); // T
+    blanco.extend(b" ");
+    blanco.extend(b"   ");
+    blanco.push(0);
+    assert_eq!(&dbf[hl..hl + rl], &blanco[..]);
+    // NULL: el bit y el campo en blanco.
+    assert_eq!(dbf[hl + 2 * rl - 1], 1);
+    assert_eq!(t.registro(2).unwrap().valor("CN"), Some(&Valor::Nulo));
+    assert_ne!(t.registro(1).unwrap().valor("CN"), Some(&Valor::Nulo));
+}
+
+#[test]
+fn altas_bloqueadas() {
+    let e = Entorno::nuevo();
+    // Un tag UNIQUE no se mantiene: un alta tendría que entrar en él.
+    let mut unico = tag_nombre();
+    unico.opciones |= 0x01;
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc(), unico]);
+    let antes = std::fs::read(&ruta).unwrap();
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_altas().unwrap().contains("UNIQUE"));
+    let m = sin_permiso_alta(w.agregar(&[("NUM_DOC", texto("X"))], Ejecucion::Aplicar));
+    assert!(m.contains("UNIQUE"), "{m}");
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+
+    // Campos general: su blanco no se ha comprobado contra VFP.
+    ConstructorDbf::vfp()
+        .campo("G", b'G', 4, 0)
+        .escribir(&e.carpeta(), "gen.dbf");
+    assert!(e.abrir("gen").bloqueo_altas().unwrap().contains("general"));
+
+    // Datos tras el último registro que la cabecera no cuenta.
+    let mut c = ConstructorDbf::vfp().campo("X", b'C', 2, 0);
+    c = c.registro(b' ', &[b"a"]).registro(b' ', &[b"b"]);
+    c.registros_cabecera = Some(1);
+    let ruta = c.escribir(&e.carpeta(), "cola.dbf");
+    let antes = std::fs::read(&ruta).unwrap();
+    let m = sin_permiso_alta(e.abrir("cola").agregar(&[], Ejecucion::Aplicar));
+    assert!(m.contains("bytes"), "{m}");
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+}

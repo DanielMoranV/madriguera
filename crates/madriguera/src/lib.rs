@@ -38,6 +38,6 @@ pub use codepage::Codepage;
 pub use dbc::Dbc;
 pub use dbf::{OpcionesApertura, Registro, Tabla, Valor};
 pub use error::{Error, Resultado};
-pub use escritura::{Cambio, Ejecucion, Escritor};
+pub use escritura::{Alta, Cambio, Ejecucion, Escritor};
 pub use fuentes::Configuracion;
 pub use indice::{Busqueda, Criterio, Indice, ModoBusqueda, Sobre, Via};

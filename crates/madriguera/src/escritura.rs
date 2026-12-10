@@ -3,7 +3,9 @@
 //! - **cambios** de campos sin regla en el DBC, incluidos los memos `M` (fase
 //!   5b) y los campos indexados (fase 5c): el CDX se actualiza como VFP, ver
 //!   `cdx/escritura.rs`;
-//! - **baja lógica** (`DELETE`) y **recuperación** (`RECALL`).
+//! - **baja lógica** (`DELETE`) y **recuperación** (`RECALL`);
+//! - **altas** (`INSERT`, fase 5c): campos en blanco como VFP, autoincrementales
+//!   y la clave en todos los tags. Ver [`Escritor::agregar`].
 //!
 //! Todo lo demás se rechaza con [`Error::EscrituraNoPermitida`] antes de
 //! escribir: campos de tags `FOR`, `UNIQUE` o descendentes, campos general y
@@ -12,10 +14,10 @@
 //! tag (el índice no corresponde a los datos) o si un tag candidato quedaría
 //! con claves repetidas.
 //!
-//! Orden de escritura (ver `docs/LECCIONES.md`, 17): los memos, `fsync`, el
-//! registro, `fsync`, las páginas nuevas del CDX, `fsync`, las que cambian,
-//! `fsync`, la fecha de la cabecera, `fsync`. No se tocan el contador de
-//! registros ni el `0x1A` final.
+//! Orden de escritura de un cambio (ver `docs/LECCIONES.md`, 17): los memos,
+//! `fsync`, el registro, `fsync`, las páginas nuevas del CDX, `fsync`, las que
+//! cambian, `fsync`, la fecha de la cabecera, `fsync`. Un cambio no toca el
+//! contador de registros ni el `0x1A` final; un alta sí.
 //!
 //! Memos, como VFP: un memo vacío deja el puntero a 0; si el texto nuevo cabe
 //! en los bloques que ya ocupa el viejo, se sobrescribe en el sitio (solo
@@ -37,7 +39,8 @@ use crate::codepage::Codepage;
 use crate::dbc::{propiedad, Dbc};
 use crate::dbf::codificar::{codificar, datos_memo};
 use crate::dbf::{
-    OpcionesApertura, Registro, Tabla, TipoCampo, Valor, BANDERA_ACTIVO, BANDERA_BORRADO,
+    Cabecera, OpcionesApertura, Registro, Tabla, TipoCampo, Valor, BANDERA_ACTIVO, BANDERA_BORRADO,
+    MARCA_EOF,
 };
 use crate::error::{Error, Resultado};
 use crate::es::{ArchivoEscritura, Origen};
@@ -63,6 +66,15 @@ pub struct Cambio {
     pub escrito: bool,
 }
 
+/// Resultado de un alta: el registro tal como queda.
+#[derive(Debug, Clone)]
+pub struct Alta {
+    pub numero: u32,
+    pub registro: Registro,
+    /// Si se escribió en el archivo. `false` al simular.
+    pub escrito: bool,
+}
+
 impl Cambio {
     /// Campos cuyo valor cambia, con (antes, después).
     pub fn diferencias(&self) -> Vec<(&str, &Valor, &Valor)> {
@@ -82,14 +94,11 @@ const PROPIEDADES_TABLA_INOCUAS: &[u8] = &[
     propiedad::COMENTARIO,
     propiedad::TEXTO_REGLA,
     propiedad::VALOR_POR_OMISION,
-    // Solo actúa en altas, que esta fase no hace.
-    propiedad::TRIGGER_INSERT,
     propiedad::CLAVE_PRIMARIA,
 ];
 const PROPIEDADES_CAMPO_INOCUAS: &[u8] = &[
     propiedad::COMENTARIO,
     propiedad::TEXTO_REGLA,
-    propiedad::VALOR_POR_OMISION,
     propiedad::MASCARA,
     propiedad::FORMATO,
     propiedad::TITULO,
@@ -103,6 +112,13 @@ pub struct Escritor {
     bloqueo_cambios: Option<String>,
     /// Motivo por el que no se puede dar de baja ni recuperar.
     bloqueo_bajas: Option<String>,
+    /// Motivos del DBC que bloquean los cambios de campos pero no las altas
+    /// (trigger de update).
+    bloqueo_cambios_dbc: Vec<String>,
+    /// Motivo por el que no se pueden añadir registros.
+    bloqueo_altas: Option<String>,
+    /// Campo (en mayúsculas) que un alta debe dar, y por qué.
+    obligatorios_alta: BTreeMap<String, String>,
     /// Campo (en mayúsculas) → motivo por el que no se puede cambiar.
     bloqueo_campos: BTreeMap<String, String>,
     /// FPT abierto para escribir, si la tabla tiene memos escribibles.
@@ -126,6 +142,7 @@ struct CdxEscribible {
 struct TagMantenido {
     tag: TagEditable,
     cabecera: u64,
+    nulos: bool,
     expresion: Expresion,
     candidato: bool,
 }
@@ -151,6 +168,7 @@ impl std::fmt::Debug for Escritor {
             .field("tabla", &self.tabla.ruta())
             .field("bloqueo_cambios", &self.bloqueo_cambios)
             .field("bloqueo_bajas", &self.bloqueo_bajas)
+            .field("bloqueo_altas", &self.bloqueo_altas)
             .field("bloqueo_campos", &self.bloqueo_campos)
             .finish()
     }
@@ -169,6 +187,9 @@ impl Escritor {
             tabla,
             bloqueo_cambios: None,
             bloqueo_bajas: None,
+            bloqueo_cambios_dbc: Vec::new(),
+            bloqueo_altas: None,
+            obligatorios_alta: BTreeMap::new(),
             bloqueo_campos: BTreeMap::new(),
             memo,
             motivo_memo,
@@ -192,6 +213,17 @@ impl Escritor {
         self.bloqueo_bajas.as_deref()
     }
 
+    /// Por qué no se pueden añadir registros, si es el caso.
+    pub fn bloqueo_altas(&self) -> Option<&str> {
+        self.bloqueo_altas.as_deref()
+    }
+
+    /// Campos que un alta tiene que dar (su valor por omisión del DBC no lo
+    /// calcula el motor) y por qué.
+    pub fn obligatorios_alta(&self) -> &BTreeMap<String, String> {
+        &self.obligatorios_alta
+    }
+
     /// Campos que no se pueden cambiar y por qué.
     pub fn campos_bloqueados(&self) -> &BTreeMap<String, String> {
         &self.bloqueo_campos
@@ -200,7 +232,29 @@ impl Escritor {
     fn calcular_bloqueos(&mut self) {
         let mut todo: Vec<String> = Vec::new();
         let mut bajas: Vec<String> = Vec::new();
+        let mut altas: Vec<String> = Vec::new();
         let cab = self.tabla.cabecera().clone();
+
+        // Un alta escribe todos los campos: los que no se dan, en blanco. El
+        // blanco de estos tipos aún no se ha comprobado contra VFP.
+        for c in cab.campos.iter().filter(|c| !c.es_sistema()) {
+            let motivo = if matches!(c.tipo, TipoCampo::General | TipoCampo::Blob) {
+                Some("general o blob")
+            } else if c.tipo.es_variable() {
+                Some("V o Q")
+            } else if matches!(c.tipo, TipoCampo::Desconocido(_)) {
+                Some("de tipo desconocido")
+            } else if c.tipo == TipoCampo::Memo && c.longitud != 4 {
+                Some("memo con puntero de 10 dígitos")
+            } else if c.es_autoinc() && (c.tipo != TipoCampo::Entero || c.autoinc_paso == 0) {
+                Some("autoincremental que no es entero o tiene paso 0")
+            } else {
+                None
+            };
+            if let Some(m) = motivo {
+                altas.push(format!("el campo {} es {m}", c.nombre));
+            }
+        }
 
         for c in &cab.campos {
             if c.es_sistema() {
@@ -288,6 +342,7 @@ impl Escritor {
                             (None, Ok(_)) => mantenidos.push(TagMantenido {
                                 tag: TagEditable::from(&t.tag),
                                 cabecera: t.tag.offset_cabecera,
+                                nulos: t.tag.admite_nulos(),
                                 expresion: x.clone(),
                                 candidato: t.tag.opciones & OPCION_CANDIDATO != 0,
                             }),
@@ -296,6 +351,8 @@ impl Escritor {
                                     Err(e) => format!("no se pudo abrir el CDX para escribir: {e}"),
                                     Ok(_) => unreachable!(),
                                 });
+                                // Un alta entra en todos los tags.
+                                altas.push(format!("el tag {} {motivo}", t.nombre()));
                                 for campo in x.campos_usados(&cab) {
                                     self.bloquear_campo(
                                         campo,
@@ -327,23 +384,43 @@ impl Escritor {
                     "la tabla pertenece a un DBC que no se pudo leer: {e}"
                 )),
                 Ok(None) => todo.push("la cabecera indica DBC pero no trae su ruta".into()),
-                Ok(Some(dbc)) => self.bloqueos_dbc(&dbc, &mut todo, &mut bajas),
+                Ok(Some(dbc)) => self.bloqueos_dbc(&dbc, &mut todo, &mut bajas, &mut altas),
             }
         }
 
         if !todo.is_empty() {
-            let m = todo.join("; ");
-            self.bloqueo_cambios = Some(m.clone());
-            bajas.insert(0, m);
+            bajas.insert(0, todo.join("; "));
+        }
+        let cambios: Vec<String> = todo
+            .iter()
+            .chain(&self.bloqueo_cambios_dbc)
+            .cloned()
+            .collect();
+        if !cambios.is_empty() {
+            self.bloqueo_cambios = Some(cambios.join("; "));
         }
         let mut vistos = HashSet::new();
         bajas.retain(|m| vistos.insert(m.clone()));
         if !bajas.is_empty() {
             self.bloqueo_bajas = Some(bajas.join("; "));
         }
+        if !todo.is_empty() {
+            altas.insert(0, todo.join("; "));
+        }
+        let mut vistos = HashSet::new();
+        altas.retain(|m| vistos.insert(m.clone()));
+        if !altas.is_empty() {
+            self.bloqueo_altas = Some(altas.join("; "));
+        }
     }
 
-    fn bloqueos_dbc(&mut self, dbc: &Dbc, todo: &mut Vec<String>, bajas: &mut Vec<String>) {
+    fn bloqueos_dbc(
+        &mut self,
+        dbc: &Dbc,
+        todo: &mut Vec<String>,
+        bajas: &mut Vec<String>,
+        altas: &mut Vec<String>,
+    ) {
         let archivo = self
             .tabla
             .ruta()
@@ -369,29 +446,51 @@ impl Escritor {
                     // RECALL también cuenta como modificación del registro.
                     bajas.push(m);
                 }
+                propiedad::TRIGGER_INSERT => altas.push(format!(
+                    "el DBC tiene trigger de insert ({}) que VFP ejecutaría y el motor no",
+                    t.texto(*id).unwrap_or_default()
+                )),
                 propiedad::TRIGGER_DELETE => bajas.push(format!(
                     "el DBC tiene trigger de delete ({}) que VFP ejecutaría y el motor no",
                     t.texto(*id).unwrap_or_default()
                 )),
-                propiedad::REGLA => cambios.push(format!(
-                    "el DBC tiene regla de registro ({})",
-                    t.texto(*id).unwrap_or_default()
-                )),
+                propiedad::REGLA => {
+                    let m = format!(
+                        "el DBC tiene regla de registro ({})",
+                        t.texto(*id).unwrap_or_default()
+                    );
+                    cambios.push(m.clone());
+                    // Como antes de las altas: también bloquea las bajas.
+                    bajas.push(m.clone());
+                    altas.push(m);
+                }
                 id if PROPIEDADES_TABLA_INOCUAS.contains(&id) => {}
                 id => todo.push(format!("propiedad {id} del DBC desconocida en la tabla")),
             }
         }
-        todo.extend(cambios.iter().cloned());
+        // Bloquean los cambios, pero no las altas.
+        self.bloqueo_cambios_dbc = cambios;
         for campo in dbc.campos(t) {
             for (id, _) in &campo.propiedades {
                 match *id {
-                    propiedad::REGLA => self.bloquear_campo(
-                        &campo.nombre,
-                        format!(
+                    propiedad::REGLA => {
+                        let m = format!(
                             "regla de validación en el DBC ({})",
                             campo.texto(*id).unwrap_or_default()
-                        ),
-                    ),
+                        );
+                        // VFP la comprueba en un alta aunque no se dé el campo.
+                        altas.push(format!("el campo {} tiene {m}", campo.nombre));
+                        self.bloquear_campo(&campo.nombre, m);
+                    }
+                    propiedad::VALOR_POR_OMISION => {
+                        self.obligatorios_alta.insert(
+                            campo.nombre.to_ascii_uppercase(),
+                            format!(
+                                "tiene valor por omisión en el DBC ({}) que el motor no calcula",
+                                campo.texto(*id).unwrap_or_default()
+                            ),
+                        );
+                    }
                     id if PROPIEDADES_CAMPO_INOCUAS.contains(&id) => {}
                     id => self.bloquear_campo(
                         &campo.nombre,
@@ -442,9 +541,24 @@ impl Escritor {
             ));
         }
         let (antes_crudo, antes) = self.leer(numero, esperado)?;
+        let mut nuevo = antes_crudo.clone();
+        let memos = self.poner_campos(&mut nuevo, campos, Some(&antes_crudo), "cambiar")?;
+        let claves = self.cambios_de_clave(&antes_crudo, &nuevo)?;
+        self.terminar(numero, antes_crudo, antes, nuevo, memos, claves, ejecucion)
+    }
+
+    /// Pone los campos en los bytes del registro. Los memos quedan pendientes
+    /// (se escriben antes que el registro). `antes`: los bytes que tenía el
+    /// registro, para no reescribir un memo igual; `None` en un alta.
+    fn poner_campos(
+        &self,
+        nuevo: &mut [u8],
+        campos: &[(&str, Valor)],
+        antes: Option<&[u8]>,
+        verbo: &str,
+    ) -> Resultado<Vec<MemoPendiente>> {
         let cab = self.tabla.cabecera();
         let codepage: Codepage = self.tabla.codepage();
-        let mut nuevo = antes_crudo.clone();
         let mut memos = Vec::new();
         let mut vistos = HashSet::new();
         for (nombre, valor) in campos {
@@ -460,7 +574,7 @@ impl Escritor {
                 .find(|c| c.nombre == clave && !c.es_sistema())
                 .ok_or_else(|| Error::BusquedaInvalida(format!("no existe el campo {clave}")))?;
             if let Some(m) = self.bloqueo_campos.get(&clave) {
-                return Err(self.no_permitida(format!("el campo {clave} no se puede cambiar: {m}")));
+                return Err(self.no_permitida(format!("el campo {clave} no se puede {verbo}: {m}")));
             }
             let no_valido = |motivo| Error::ValorNoValido {
                 campo: clave.clone(),
@@ -469,9 +583,12 @@ impl Escritor {
             let cod = if campo.tipo.usa_memo() && !matches!(valor, Valor::Nulo) {
                 let datos = datos_memo(campo, valor, codepage).map_err(no_valido)?;
                 // Sin cambio de contenido no se toca el FPT. Un memo viejo
-                // ilegible cuenta como distinto: se escribe uno nuevo.
-                let viejo = self.tabla.memo_crudo(&antes_crudo, &clave).ok().flatten();
-                if viejo.unwrap_or_default() != datos {
+                // ilegible cuenta como distinto: se escribe uno nuevo. En un
+                // alta no hay memo viejo.
+                let viejo = antes
+                    .and_then(|a| self.tabla.memo_crudo(a, &clave).ok().flatten())
+                    .unwrap_or_default();
+                if viejo != datos {
                     let indice = cab
                         .campos
                         .iter()
@@ -519,8 +636,7 @@ impl Escritor {
                 _ => {}
             }
         }
-        let claves = self.cambios_de_clave(&antes_crudo, &nuevo)?;
-        self.terminar(numero, antes_crudo, antes, nuevo, memos, claves, ejecucion)
+        Ok(memos)
     }
 
     /// Claves que cambian en los tags mantenidos.
@@ -533,7 +649,11 @@ impl Escritor {
         for (i, t) in cdx.tags.iter().enumerate() {
             let clave = |registro| {
                 t.expresion
-                    .clave(&Contexto { cabecera, registro }, t.tag.longitud_clave)
+                    .clave(
+                        &Contexto { cabecera, registro },
+                        t.tag.longitud_clave,
+                        t.nulos,
+                    )
                     .map_err(|e| {
                         self.no_permitida(format!(
                             "no se pudo calcular la clave del tag {}: {e}",
@@ -588,6 +708,216 @@ impl Escritor {
             ed.insertar(&t.tag, &c.nueva, numero)?;
         }
         Ok(Some(ed))
+    }
+
+    /// Decodifica un registro cuyos memos nuevos aún no están en el FPT: su
+    /// valor sale de los datos pendientes.
+    fn decodificar_con_memos(
+        &self,
+        numero: u32,
+        bytes: &[u8],
+        memos: &[MemoPendiente],
+    ) -> Resultado<Registro> {
+        let mut r = self.tabla.decodificar(numero, bytes)?;
+        for m in memos {
+            let campo = &self.tabla.cabecera().campos[m.campo];
+            if let Some(i) = r.esquema().posicion(&campo.nombre) {
+                r.valores[i] = if m.datos.is_empty() {
+                    Valor::Vacio
+                } else if campo.es_binario() {
+                    Valor::Binario(m.datos.clone())
+                } else {
+                    Valor::Texto(self.tabla.codepage().decodificar(&m.datos))
+                };
+            }
+        }
+        Ok(r)
+    }
+
+    /// Añade un registro (`INSERT INTO … (campos) VALUES …` con `SET NULL
+    /// OFF`): los campos que no se dan quedan en blanco, no NULL; los
+    /// autoincrementales toman el siguiente valor de la cabecera; la clave
+    /// entra en todos los tags.
+    ///
+    /// Orden de escritura: los memos, `fsync`; el registro y el `0x1A` final,
+    /// `fsync`; la cabecera (autoincrementales, fecha y contador), `fsync`; el
+    /// CDX. Si algo falla antes de la cabecera, el registro queda fuera de la
+    /// tabla y la siguiente alta lo sobrescribe.
+    pub fn agregar(&mut self, campos: &[(&str, Valor)], ejecucion: Ejecucion) -> Resultado<Alta> {
+        if let Some(m) = &self.bloqueo_altas {
+            return Err(self.no_permitida(m.clone()));
+        }
+        let dados: HashSet<String> = campos.iter().map(|(c, _)| c.to_ascii_uppercase()).collect();
+        if let Some((c, m)) = self
+            .obligatorios_alta
+            .iter()
+            .find(|(c, _)| !dados.contains(*c))
+        {
+            return Err(self.no_permitida(format!("falta el campo {c}: {m}")));
+        }
+        self.tabla.refrescar()?;
+        let cab = self.tabla.cabecera().clone();
+        // El contador y los autoincrementales, del archivo: la cabecera en
+        // memoria es la de la apertura.
+        let mut contador = [0u8; 4];
+        self.archivo.leer_exacto(4, &mut contador)?;
+        let registros = u32::from_le_bytes(contador);
+        let numero = registros
+            .checked_add(1)
+            .ok_or_else(|| self.no_permitida("la tabla llegó al máximo de registros".into()))?;
+        let offset = self.tabla.offset(numero);
+        let tamano = self.archivo.firma()?.tamano;
+        if tamano != offset && tamano != offset + 1 {
+            return Err(self.no_permitida(format!(
+                "la tabla tiene {tamano} bytes y la cabecera dice {registros} registros: tras el \
+                 último se esperaba el final del archivo (offset {offset}, o un 0x1A)"
+            )));
+        }
+        // Límite de VFP: 2 GB por archivo.
+        if offset + cab.longitud_registro as u64 + 1 > i32::MAX as u64 {
+            return Err(self.no_permitida("la tabla llegaría a 2 GB".into()));
+        }
+
+        let mut nuevo = registro_en_blanco(&cab);
+        let mut autoinc = Vec::new();
+        for (i, c) in cab.campos.iter().enumerate() {
+            if !c.es_autoinc() {
+                continue;
+            }
+            if dados.contains(&c.nombre) {
+                return Err(self.no_permitida(format!(
+                    "el campo {} es autoincremental: no se da en un alta",
+                    c.nombre
+                )));
+            }
+            // Descriptor del campo: 32 bytes por campo desde el byte 32.
+            let desc = 32 + 32 * i as u64;
+            let mut d = [0u8; 32];
+            self.archivo.leer_exacto(desc, &mut d)?;
+            let nombre = String::from_utf8_lossy(&d[..11]);
+            if !nombre
+                .trim_end_matches('\0')
+                .eq_ignore_ascii_case(&c.nombre)
+            {
+                return Err(self.no_permitida(format!(
+                    "el descriptor del campo {} no está donde se esperaba",
+                    c.nombre
+                )));
+            }
+            if d[23] == 0 {
+                return Err(
+                    self.no_permitida(format!("el autoincremental {} tiene paso 0", c.nombre))
+                );
+            }
+            let valor = u32::from_le_bytes([d[19], d[20], d[21], d[22]]);
+            let siguiente = (valor as i32)
+                .checked_add(i32::from(d[23]))
+                .ok_or_else(|| {
+                    self.no_permitida(format!("el autoincremental {} se desborda", c.nombre))
+                })?;
+            nuevo[c.desplazamiento..c.desplazamiento + 4].copy_from_slice(&valor.to_le_bytes());
+            autoinc.push((desc, valor, siguiente as u32));
+        }
+        let memos = self.poner_campos(&mut nuevo, campos, None, "dar")?;
+        let registro = self.decodificar_con_memos(numero, &nuevo, &memos)?;
+
+        let editor = match &self.cdx {
+            Some(cdx) => Some(self.preparar_alta_cdx(cdx, numero, &nuevo)?),
+            None => None,
+        };
+        if ejecucion == Ejecucion::Simular {
+            return Ok(Alta {
+                numero,
+                registro,
+                escrito: false,
+            });
+        }
+
+        // Última comprobación: nadie añadió registros mientras tanto.
+        let mut ahora = [0u8; 4];
+        self.archivo.leer_exacto(4, &mut ahora)?;
+        let mut cambiado = ahora != contador || self.archivo.firma()?.tamano != tamano;
+        for (desc, valor, _) in &autoinc {
+            let mut v = [0u8; 4];
+            self.archivo.leer_exacto(desc + 19, &mut v)?;
+            cambiado |= u32::from_le_bytes(v) != *valor;
+        }
+        if cambiado {
+            return Err(Error::ArchivoCambio {
+                ruta: self.tabla.ruta().to_path_buf(),
+            });
+        }
+
+        for m in &memos {
+            let campo = &cab.campos[m.campo];
+            let bloque = self.escribir_memo(0, &m.datos)?;
+            nuevo[campo.desplazamiento..campo.desplazamiento + 4]
+                .copy_from_slice(&bloque.to_le_bytes());
+        }
+        let mut bytes = nuevo;
+        bytes.push(MARCA_EOF);
+        self.archivo.escribir_en(offset, &bytes)?;
+        self.archivo.sincronizar()?;
+
+        for (desc, _, siguiente) in &autoinc {
+            self.archivo
+                .escribir_en(desc + 19, &siguiente.to_le_bytes())?;
+        }
+        let hoy = Local::now().date_naive();
+        let mut cabecera = vec![(hoy.year() % 100) as u8, hoy.month() as u8, hoy.day() as u8];
+        cabecera.extend_from_slice(&numero.to_le_bytes());
+        self.archivo.escribir_en(1, &cabecera)?;
+        self.archivo.sincronizar()?;
+
+        if let Some(ed) = editor {
+            ed.escribir()?;
+        }
+        self.tabla.refrescar()?;
+        Ok(Alta {
+            numero,
+            registro,
+            escrito: true,
+        })
+    }
+
+    /// Inserta la clave del registro nuevo en cada tag mantenido, en memoria.
+    /// Un tag candidato no admite una clave que ya tenga.
+    fn preparar_alta_cdx<'c>(
+        &self,
+        cdx: &'c CdxEscribible,
+        numero: u32,
+        registro: &[u8],
+    ) -> Resultado<EditorCdx<'c>> {
+        let cabecera = self.tabla.cabecera();
+        let mut ed = EditorCdx::nuevo(&cdx.archivo)?;
+        for t in &cdx.tags {
+            let clave = t
+                .expresion
+                .clave(
+                    &Contexto { cabecera, registro },
+                    t.tag.longitud_clave,
+                    t.nulos,
+                )
+                .map_err(|e| {
+                    self.no_permitida(format!(
+                        "no se pudo calcular la clave del tag {}: {e}",
+                        t.tag.nombre
+                    ))
+                })?;
+            if t.candidato {
+                if let Some(r) = ed.registros_con_clave(&t.tag, &clave)?.first() {
+                    return Err(Error::ValorNoValido {
+                        campo: t.tag.nombre.clone(),
+                        motivo: format!(
+                            "el tag candidato {} ya tiene esa clave en el registro {r}",
+                            t.tag.nombre
+                        ),
+                    });
+                }
+            }
+            ed.insertar(&t.tag, &clave, numero)?;
+        }
+        Ok(ed)
     }
 
     /// Baja lógica (`DELETE`). Si ya estaba borrado no escribe nada.
@@ -675,20 +1005,7 @@ impl Escritor {
         claves: Vec<CambioClave>,
         ejecucion: Ejecucion,
     ) -> Resultado<Cambio> {
-        let mut despues = self.tabla.decodificar(numero, &nuevo)?;
-        // Los memos nuevos aún no están en el FPT: su valor sale de los datos.
-        for m in &memos {
-            let campo = &self.tabla.cabecera().campos[m.campo];
-            if let Some(i) = despues.esquema().posicion(&campo.nombre) {
-                despues.valores[i] = if m.datos.is_empty() {
-                    Valor::Vacio
-                } else if campo.es_binario() {
-                    Valor::Binario(m.datos.clone())
-                } else {
-                    Valor::Texto(self.tabla.codepage().decodificar(&m.datos))
-                };
-            }
-        }
+        let despues = self.decodificar_con_memos(numero, &nuevo, &memos)?;
         let editor = match &self.cdx {
             Some(cdx) => Self::preparar_cdx(cdx, numero, &claves)?,
             None => None,
@@ -802,6 +1119,28 @@ impl Escritor {
         }
         Ok(())
     }
+}
+
+/// Registro nuevo con todos los campos en blanco, como `APPEND BLANK` de VFP
+/// (experimento `docs/vfp/5c_altas.prg`): espacios en C, N, F, D y L; ceros
+/// en I, B, Y, T, los punteros de memo y `_NullFlags`.
+fn registro_en_blanco(cab: &Cabecera) -> Vec<u8> {
+    let mut r = vec![b' '; cab.longitud_registro];
+    for c in &cab.campos {
+        let cero = matches!(
+            c.tipo,
+            TipoCampo::Entero
+                | TipoCampo::Doble
+                | TipoCampo::Moneda
+                | TipoCampo::FechaHora
+                | TipoCampo::NullFlags
+        ) || (c.tipo == TipoCampo::Memo && c.longitud == 4);
+        if cero {
+            r[c.desplazamiento..c.desplazamiento + c.longitud].fill(0);
+        }
+    }
+    r[0] = BANDERA_ACTIVO;
+    r
 }
 
 /// Abre el FPT para escribir, o explica por qué sus memos no se pueden

@@ -53,6 +53,9 @@ const PROFUNDIDAD_MAXIMA: usize = 64;
 
 pub const OPCION_UNICO: u8 = 0x01;
 pub const OPCION_FOR: u8 = 0x08;
+/// El tag admite NULL: cada clave lleva delante un byte (0x80, o todo ceros
+/// si es NULL).
+pub const OPCION_NULOS: u8 = 0x02;
 
 /// Un tag (índice) dentro del CDX.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +82,10 @@ impl TagCdx {
     /// por igualdad sobre él puede perder registros duplicados.
     pub fn es_unico(&self) -> bool {
         self.opciones & OPCION_UNICO != 0
+    }
+    /// Admite NULL: sus claves llevan un byte de marca delante.
+    pub fn admite_nulos(&self) -> bool {
+        self.opciones & OPCION_NULOS != 0
     }
     /// Solo contiene los registros que cumplen el `FOR`.
     pub fn tiene_filtro(&self) -> bool {

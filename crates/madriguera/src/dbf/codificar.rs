@@ -125,7 +125,10 @@ pub(crate) fn codificar(
                     let f = d
                         .to_f64()
                         .ok_or_else(|| format!("{d} no cabe en un doble"))?;
-                    if Decimal::try_from(f).ok() != Some(*d) {
+                    // Se acepta si es la forma más corta que identifica al
+                    // doble (la que muestra cualquier lenguaje al imprimirlo).
+                    let corta = f.to_string().parse::<Decimal>().ok();
+                    if corta.map(|c| c.normalize()) != Some(d.normalize()) {
                         return Err(format!("{d} no se representa exacto en un doble"));
                     }
                     f

@@ -249,14 +249,34 @@ impl Expresion {
         }
     }
 
-    /// Clave de índice de longitud `longitud` para el registro.
-    pub fn clave(&self, ctx: &Contexto<'_>, longitud: usize) -> Result<Vec<u8>, String> {
-        clave_de_valor(&self.evaluar(ctx)?, longitud)
+    /// Clave de índice de longitud `longitud` para el registro. `nulos`: el
+    /// tag admite NULL (ver [`clave_de_valor`]).
+    pub fn clave(
+        &self,
+        ctx: &Contexto<'_>,
+        longitud: usize,
+        nulos: bool,
+    ) -> Result<Vec<u8>, String> {
+        clave_de_valor(&self.evaluar(ctx)?, longitud, nulos)
     }
 }
 
 /// Convierte un valor evaluado en bytes de clave de índice.
-pub fn clave_de_valor(v: &V, longitud: usize) -> Result<Vec<u8>, String> {
+///
+/// En un tag que admite NULL (opción 0x02, sobre un campo NULL), VFP antepone
+/// un byte: `0x80` y la clave normal, o todo ceros si el valor es NULL.
+pub fn clave_de_valor(v: &V, longitud: usize, nulos: bool) -> Result<Vec<u8>, String> {
+    if nulos {
+        if matches!(v, V::Nulo) {
+            return Ok(vec![0; longitud]);
+        }
+        let resto = longitud
+            .checked_sub(1)
+            .ok_or("tag con NULL sin espacio para la marca")?;
+        let mut k = vec![0x80];
+        k.extend(clave_de_valor(v, resto, false)?);
+        return Ok(k);
+    }
     let mut k = match v {
         V::C(b) => b.clone(),
         // Un tag numérico con clave de 4 bytes es de un campo entero (I): VFP
@@ -272,7 +292,7 @@ pub fn clave_de_valor(v: &V, longitud: usize) -> Result<Vec<u8>, String> {
         V::D(f) => clave::clave_fecha(*f).to_vec(),
         V::T(f) => clave::clave_fecha_hora(*f).to_vec(),
         V::L(b) => vec![if *b { b'T' } else { b'F' }],
-        V::Nulo => return Err("claves con NULL aún no soportadas".into()),
+        V::Nulo => return Err("clave NULL en un tag que no admite NULL".into()),
     };
     let relleno = if matches!(v, V::C(_)) { b' ' } else { 0 };
     k.resize(longitud, relleno);
@@ -1467,10 +1487,23 @@ mod pruebas {
     fn claves_de_enteros_como_vfp() {
         // Claves reales de un tag sobre un campo I (sc1001.NRO_TUR).
         let n = |x: i64| V::N(Decimal::from(x));
-        assert_eq!(clave_de_valor(&n(1), 4).unwrap(), [0x80, 0, 0, 0x01]);
-        assert_eq!(clave_de_valor(&n(0x51), 4).unwrap(), [0x80, 0, 0, 0x51]);
-        assert_eq!(clave_de_valor(&n(-1), 4).unwrap(), [0x7F, 0xFF, 0xFF, 0xFF]);
-        assert!(clave_de_valor(&V::N(Decimal::new(15, 1)), 4).is_err());
+        assert_eq!(clave_de_valor(&n(1), 4, false).unwrap(), [0x80, 0, 0, 0x01]);
+        assert_eq!(
+            clave_de_valor(&n(0x51), 4, false).unwrap(),
+            [0x80, 0, 0, 0x51]
+        );
+        assert_eq!(
+            clave_de_valor(&n(-1), 4, false).unwrap(),
+            [0x7F, 0xFF, 0xFF, 0xFF]
+        );
+        assert!(clave_de_valor(&V::N(Decimal::new(15, 1)), 4, false).is_err());
+        // Tag que admite NULL: byte de marca delante, o todo ceros (dif5ca).
+        assert_eq!(
+            clave_de_valor(&V::C(b"AB".to_vec()), 6, true).unwrap(),
+            [0x80, b'A', b'B', b' ', b' ', b' ']
+        );
+        assert_eq!(clave_de_valor(&V::Nulo, 6, true).unwrap(), [0; 6]);
+        assert!(clave_de_valor(&V::Nulo, 6, false).is_err());
     }
 
     #[test]
@@ -1484,13 +1517,13 @@ mod pruebas {
         let e = Expresion::compilar("UPPER(NOMBRE)", &cab, Codepage::Windows1252).unwrap();
         assert_eq!(e.tipo(), Tipo::Caracter);
         assert_eq!(
-            e.clave(&ctx, 12).unwrap(),
+            e.clave(&ctx, 12, false).unwrap(),
             Codepage::Windows1252.codificar("PEÑA        ").unwrap()
         );
         let e = Expresion::compilar("IMPORTE", &cab, Codepage::Windows1252).unwrap();
         assert_eq!(e.tipo(), Tipo::Numerico);
         assert_eq!(
-            e.clave(&ctx, 8).unwrap(),
+            e.clave(&ctx, 8, false).unwrap(),
             clave::doble_ordenable(-12.5).to_vec()
         );
         assert!(e.campo_unico(&cab).is_some());

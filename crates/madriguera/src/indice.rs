@@ -140,6 +140,7 @@ impl Indice {
         let objetivo = Objetivo {
             expresion,
             longitud: tag.tag.longitud_clave,
+            nulos: tag.tag.admite_nulos(),
         };
         let Some(limites) = objetivo.limites(tabla, criterio)? else {
             return Ok(Vec::new());
@@ -203,7 +204,10 @@ impl Indice {
                 cabecera: tabla.cabecera(),
                 registro,
             };
-            match objetivo.expresion.clave(&ctx, objetivo.longitud) {
+            match objetivo
+                .expresion
+                .clave(&ctx, objetivo.longitud, objetivo.nulos)
+            {
                 Ok(calculada) if &calculada == clave => {}
                 Ok(calculada) => {
                     return Err(self.inconsistente(format!(
@@ -293,7 +297,7 @@ impl Indice {
                     cabecera: tabla.cabecera(),
                     registro: por_numero[r],
                 };
-                match expresion.clave(&ctx, tag.tag.longitud_clave) {
+                match expresion.clave(&ctx, tag.tag.longitud_clave, tag.tag.admite_nulos()) {
                     Ok(c) if &c == k => informe.correctas += 1,
                     otro => informe.anotar(max_detalle, *r, k, otro),
                 }
@@ -457,6 +461,7 @@ pub struct Busqueda {
 struct Objetivo<'a> {
     expresion: &'a Expresion,
     longitud: usize,
+    nulos: bool,
 }
 
 struct Limites {
@@ -598,7 +603,7 @@ impl Objetivo<'_> {
             (Tipo::Logico, Valor::Logico(b)) => V::L(*b),
             _ => return Err(incompatible()),
         };
-        clave_de_valor(&valor, self.longitud)
+        clave_de_valor(&valor, self.longitud, self.nulos)
             .map(Some)
             .map_err(Error::BusquedaInvalida)
     }
@@ -743,10 +748,11 @@ impl Tabla {
         motivo: String,
     ) -> Resultado<Busqueda> {
         let compilada;
-        let (expresion, longitud) = match (sobre, tag) {
+        let (expresion, longitud, nulos) = match (sobre, tag) {
             (_, Some(t)) if t.expresion.is_ok() => (
                 t.expresion.as_ref().expect("comprobado"),
                 t.tag.longitud_clave,
+                t.tag.admite_nulos(),
             ),
             (Sobre::Campo(c), _) => {
                 let campo = self
@@ -765,7 +771,7 @@ impl Tabla {
                 }
                 compilada = Expresion::compilar(&campo.nombre, self.cabecera(), self.codepage())?;
                 let l = longitud_natural(&compilada, self);
-                (&compilada, l)
+                (&compilada, l, false)
             }
             (Sobre::Tag(t), _) => {
                 return Err(Error::BusquedaInvalida(format!(
@@ -776,6 +782,7 @@ impl Tabla {
         let objetivo = Objetivo {
             expresion,
             longitud,
+            nulos,
         };
         let Some(limites) = objetivo.limites(self, criterio)? else {
             return Ok(Busqueda {
@@ -791,7 +798,7 @@ impl Tabla {
             };
             // Un registro cuya clave no se puede calcular (dato corrupto) no
             // coincide con nada.
-            if let Ok(k) = expresion.clave(&ctx, longitud) {
+            if let Ok(k) = expresion.clave(&ctx, longitud, nulos) {
                 if limites.contiene(&k) {
                     encontrados.push(self.decodificar(n, bytes)?);
                 }
