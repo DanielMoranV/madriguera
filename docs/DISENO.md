@@ -219,6 +219,15 @@ permisos por fuente; TLS recomendado si viajan datos personales.
    ocultos que tampoco existen al escribir y auditoría obligatoria con el
    cliente. CLI, Python y servidor comparten el informe y la auditoría
    (`auditoria.rs`).
+8. **Integridad referencial del DBC** — *hecha*. `ri.rs` reconoce el código
+   que genera el asistente RI de VFP 9 en los procedimientos almacenados
+   (`StoredProceduresSource`) regenerándolo con sus plantillas y comparando.
+   Con los triggers reconocidos, las tablas padre admiten cambios salvo en la
+   clave y `RECALL`, y `borrar` da de baja en cascada los hijos como VFP
+   (orden medido con Process Monitor, diferencial byte a byte;
+   `LECCIONES.md`, 26). El informe lleva `cascada: [{tabla, recno}]`.
+   Pendiente: cambiar la clave del padre (cascada de update), cascadas
+   anidadas y las variantes restrict.
 
 ## Pruebas
 

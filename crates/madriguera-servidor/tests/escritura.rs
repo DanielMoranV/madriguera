@@ -254,6 +254,7 @@ async fn alta_baja_y_recuperacion() {
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["borrado"], json!({"antes": false, "despues": true}));
+    assert_eq!(v["cascada"], json!([]));
     let (s, v) = p
         .pedir(
             "POST",

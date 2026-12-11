@@ -481,6 +481,45 @@ reales la mitad de los valores `T` terminan en 999. La fórmula
   las altas en sus tablas).
 - El blanco de `G`, `W`, `V` y `Q` en un alta: esas tablas no admiten altas.
 
+### 26. Integridad referencial del DBC: manda el código, no RIINFO
+
+Medido con `docs/vfp/8_ri.prg` (DBC sintético `dif8` con el código RI
+generado por `ri::generar` y cargado con `APPEND PROCEDURES`) y el código de
+Sisclin.
+
+- **El código manda.** En Sisclin, `sc0011`, `sc0015` y `sc0017` tienen
+  triggers `__ri_update_X()` / `__ri_delete_X()`, y sus relaciones tienen
+  RIINFO vacío (ignorar). Pero los procedimientos almacenados son los del
+  asistente RI de VFP 9 y hacen cascada: borrar un `sc0011` da de baja sus
+  `sc0012` y `sc0014` con el mismo `NUM_DOC`, y cambiar `NUM_DOC` lo
+  propaga. RIINFO solo lo usa el asistente para generar el código.
+- **Qué dispara cada trigger:** `DELETE` el de delete; `REPLACE` (con la
+  clave o sin ella) el de update; **`RECALL` el de insert**, no el de
+  update. `RECALL` no recupera los hijos. Con la clave igual, el trigger de
+  update del asistente no hace nada.
+- **Baja en cascada, por Process Monitor:** VFP bloquea el registro del
+  padre; abre las hijas y bloquea uno a uno los hijos vivos (`SEEK` +
+  `SCAN WHILE` por el tag de la hija); escribe todos los hijos (juntando
+  los contiguos en una escritura), suelta sus bloqueos y cierra las hijas;
+  al final escribe el registro del padre y lo suelta. No bloquea ni toca
+  ningún CDX: una baja no cambia claves.
+- **Diferencial:** la baja en cascada de Madriguera sobre `dif8\b` deja
+  `p`, `h1` y `h2` (y sus CDX y el DBC) idénticos byte a byte a la de VFP
+  sobre `dif8\a`, fecha de cabecera incluida.
+- **Aplicado:** `ri.rs` reconoce el código del asistente letra por letra
+  (sin comentarios, mayúsculas ni espacios); si alguien lo toca, la tabla
+  sigue bloqueada. Con un trigger reconocido:
+  - los cambios se permiten salvo en los campos clave de la cascada de
+    update (cambiar la clave queda pendiente);
+  - `borrar` da de baja los hijos como VFP, tomando a la vez los bloqueos
+    del registro y de todos los hijos, y escribiendo los hijos antes que
+    el registro. Exige que las hijas estén en la misma carpeta, admitan
+    bajas, no tengan su propia cascada y tengan el tag del código;
+  - un trigger de update ya no bloquea las bajas ni `RECALL`, y uno de
+    insert bloquea `RECALL`.
+- **Pendiente:** una baja en cascada con VFP trabajando a la vez en las
+  hijas (probado solo con bloqueos simulados en las pruebas).
+
 ## Operación
 
 ### 21. Pruebas y producción, separadas por configuración

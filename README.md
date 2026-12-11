@@ -24,7 +24,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | Servidor | `madriguera-servidor`: API JSON con tokens, escritura por cliente en fuentes de pruebas, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
 | SQL | protocolo PostgreSQL (DataFusion) en el servidor: psql, DBeaver, Laravel `pgsql`, pandas; filtros por índice |
 | Escritura (fases 5a a 7) | solo en fuentes de pruebas, con los bloqueos de VFP: altas, cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; auditoría; desde la CLI (simula por omisión), Python y HTTP — ver [docs/DISENO.md](docs/DISENO.md) |
-| DBC | lectura de triggers y reglas para proteger la escritura; relaciones y nombres largos pendientes |
+| DBC | lectura de triggers y reglas para proteger la escritura; integridad referencial en cascada del asistente de VFP al borrar; relaciones y nombres largos pendientes |
 
 Las decisiones de diseño salen de un sistema real en producción; están en
 [docs/LECCIONES.md](docs/LECCIONES.md).
@@ -132,7 +132,9 @@ blanco (en un memo, sin memo) y `CAMPO=NULL` lo pone a NULL. Cada escritura se
 añade a `madriguera-auditoria.jsonl` junto al archivo de configuración. Se
 rechazan, sin escribir nada, los campos de tags con `FOR`, `UNIQUE` o
 descendentes, los campos general y blob, y las tablas cuyo DBC tiene triggers
-o reglas que VFP ejecutaría. Los memos se escriben como VFP: en el sitio si
+o reglas que VFP ejecutaría. Los triggers de integridad referencial del
+asistente de VFP sí se siguen: se puede cambiar todo salvo la clave, y una
+baja da de baja también los hijos, como VFP (`cascada` en el informe). Los memos se escriben como VFP: en el sitio si
 caben en sus bloques, al final del FPT si no. Al cambiar un campo indexado se
 actualiza el CDX como lo haría VFP; si la clave actual del registro no está en
 el índice (índice desactualizado), o un tag candidato quedaría con claves

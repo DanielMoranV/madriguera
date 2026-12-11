@@ -75,6 +75,8 @@ impl Objeto {
 pub struct Dbc {
     ruta: PathBuf,
     objetos: Vec<Objeto>,
+    /// Código de los procedimientos almacenados (`StoredProceduresSource`).
+    procedimientos: Option<String>,
 }
 
 impl Dbc {
@@ -93,6 +95,7 @@ impl Dbc {
         let ruta = ruta.as_ref().to_path_buf();
         let tabla = Tabla::abrir(&ruta)?;
         let mut objetos = Vec::new();
+        let mut procedimientos = None;
         let mut error = None;
         tabla.recorrer_crudo(&mut |numero, bytes| {
             if bytes[0] == crate::dbf::BANDERA_BORRADO {
@@ -117,6 +120,11 @@ impl Dbc {
                 },
                 None => Vec::new(),
             };
+            if texto("OBJECTNAME").eq_ignore_ascii_case("StoredProceduresSource") {
+                if let Some(codigo) = tabla.memo_crudo(bytes, "CODE")? {
+                    procedimientos = Some(tabla.codepage().decodificar(&codigo));
+                }
+            }
             objetos.push(Objeto {
                 id: entero("OBJECTID"),
                 padre: entero("PARENTID"),
@@ -129,7 +137,11 @@ impl Dbc {
         if let Some(motivo) = error {
             return Err(Error::CabeceraInvalida { ruta, motivo });
         }
-        Ok(Self { ruta, objetos })
+        Ok(Self {
+            ruta,
+            objetos,
+            procedimientos,
+        })
     }
 
     pub fn ruta(&self) -> &Path {
@@ -140,6 +152,11 @@ impl Dbc {
         &self.objetos
     }
 
+    /// Código fuente de los procedimientos almacenados, si hay.
+    pub fn procedimientos(&self) -> Option<&str> {
+        self.procedimientos.as_deref()
+    }
+
     /// La tabla cuyo archivo se llama `archivo` (sin distinguir mayúsculas;
     /// se compara solo el nombre, no la carpeta).
     pub fn tabla_por_archivo(&self, archivo: &str) -> Option<&Objeto> {
@@ -148,6 +165,24 @@ impl Dbc {
                 && o.texto(propiedad::RUTA)
                     .is_some_and(|r| nombre_final(&r).eq_ignore_ascii_case(archivo))
         })
+    }
+
+    /// Archivo de la tabla `nombre` del DBC (por su nombre en el DBC, sin
+    /// distinguir mayúsculas), resuelto desde la carpeta del DBC.
+    pub fn ruta_tabla(&self, nombre: &str) -> Resultado<PathBuf> {
+        let objeto = self
+            .objetos
+            .iter()
+            .find(|o| o.tipo.eq_ignore_ascii_case("Table") && o.nombre.eq_ignore_ascii_case(nombre))
+            .ok_or_else(|| Error::NoEncontrado {
+                carpeta: self.ruta.clone(),
+                nombre: nombre.to_string(),
+            })?;
+        let ruta = objeto
+            .texto(propiedad::RUTA)
+            .unwrap_or_else(|| format!("{nombre}.dbf"));
+        let carpeta = self.ruta.parent().unwrap_or_else(|| Path::new("."));
+        resolver_enlace(carpeta, &ruta)
     }
 
     /// Campos de una tabla del DBC.

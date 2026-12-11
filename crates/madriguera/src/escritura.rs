@@ -69,6 +69,17 @@ pub struct Cambio {
     /// Si se escribió en el archivo. `false` al simular o si no había nada que
     /// cambiar.
     pub escrito: bool,
+    /// Registros hijos dados de baja por el trigger de integridad referencial
+    /// del DBC (en una simulación, los que se darían de baja).
+    pub cascada: Vec<BajaEnCascada>,
+}
+
+/// Un registro hijo dado de baja en cascada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BajaEnCascada {
+    /// Nombre de la tabla en el DBC.
+    pub tabla: String,
+    pub numero: u32,
 }
 
 /// Resultado de un alta: el registro tal como queda.
@@ -128,6 +139,17 @@ pub struct Escritor {
     bloqueo_cambios: Option<String>,
     /// Motivo por el que no se puede dar de baja ni recuperar.
     bloqueo_bajas: Option<String>,
+    /// Motivo por el que no se puede dar de baja (`DELETE`), con los de
+    /// `bloqueo_bajas`: el trigger de delete del DBC.
+    bloqueo_borrar: Option<String>,
+    /// Motivo por el que no se puede recuperar (`RECALL`), con los de
+    /// `bloqueo_bajas`: VFP dispara el trigger de insert (lección 26).
+    bloqueo_recall: Option<String>,
+    /// Hijas que el trigger RI de borrado da de baja en cascada, con su
+    /// archivo.
+    cascada_bajas: Vec<(crate::ri::Cascada, std::path::PathBuf)>,
+    /// Opciones con las que se abrió, para abrir las hijas igual.
+    opciones: OpcionesApertura,
     /// Motivos del DBC que bloquean los cambios de campos pero no las altas
     /// (trigger de update).
     bloqueo_cambios_dbc: Vec<String>,
@@ -187,6 +209,7 @@ impl std::fmt::Debug for Escritor {
             .field("tabla", &self.tabla.ruta())
             .field("bloqueo_cambios", &self.bloqueo_cambios)
             .field("bloqueo_bajas", &self.bloqueo_bajas)
+            .field("bloqueo_borrar", &self.bloqueo_borrar)
             .field("bloqueo_altas", &self.bloqueo_altas)
             .field("bloqueo_campos", &self.bloqueo_campos)
             .finish()
@@ -199,13 +222,17 @@ impl Escritor {
     pub(crate) fn abrir(ruta: &std::path::Path, opciones: OpcionesApertura) -> Resultado<Self> {
         let archivo = Arc::new(ArchivoEscritura::abrir(ruta)?);
         let origen: Arc<dyn Origen> = Arc::clone(&archivo) as Arc<dyn Origen>;
-        let tabla = Tabla::abrir_sobre(origen, opciones)?;
+        let tabla = Tabla::abrir_sobre(origen, opciones.clone())?;
         let (memo, motivo_memo) = abrir_memo(&tabla);
         let mut e = Self {
             archivo,
             tabla,
             bloqueo_cambios: None,
             bloqueo_bajas: None,
+            bloqueo_borrar: None,
+            bloqueo_recall: None,
+            cascada_bajas: Vec::new(),
+            opciones: opciones.clone(),
             bloqueo_cambios_dbc: Vec::new(),
             bloqueo_altas: None,
             obligatorios_alta: BTreeMap::new(),
@@ -297,9 +324,21 @@ impl Escritor {
         self.bloqueo_cambios.as_deref()
     }
 
-    /// Por qué no se puede dar de baja ni recuperar, si es el caso.
+    /// Por qué no se puede dar de baja un registro (`DELETE`), si no se
+    /// puede.
     pub fn bloqueo_bajas(&self) -> Option<&str> {
-        self.bloqueo_bajas.as_deref()
+        self.bloqueo_borrar.as_deref()
+    }
+
+    /// Por qué no se puede recuperar un registro (`RECALL`), si no se puede.
+    pub fn bloqueo_recuperar(&self) -> Option<&str> {
+        self.bloqueo_recall.as_deref()
+    }
+
+    /// Hijas que da de baja en cascada el trigger de integridad referencial
+    /// al dar de baja un registro.
+    pub fn cascada_bajas(&self) -> impl Iterator<Item = &crate::ri::Cascada> {
+        self.cascada_bajas.iter().map(|(c, _)| c)
     }
 
     /// Por qué no se pueden añadir registros, si es el caso.
@@ -621,6 +660,13 @@ impl Escritor {
         if !bajas.is_empty() {
             self.bloqueo_bajas = Some(bajas.join("; "));
         }
+        // DELETE y RECALL suman sus propios motivos a los comunes.
+        let unir = |comun: &Option<String>, propio: &Option<String>| match (comun, propio) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.clone().or_else(|| b.clone()),
+        };
+        self.bloqueo_borrar = unir(&self.bloqueo_bajas, &self.bloqueo_borrar);
+        self.bloqueo_recall = unir(&self.bloqueo_bajas, &self.bloqueo_recall);
         if !todo.is_empty() {
             altas.insert(0, todo.join("; "));
         }
@@ -652,25 +698,91 @@ impl Escritor {
             return;
         };
         let mut cambios = Vec::new();
+        let ri = dbc.procedimientos().map(crate::ri::analizar);
+        let tabla_dbc = t.nombre.clone();
         for (id, _) in &t.propiedades {
             match *id {
                 propiedad::TRIGGER_UPDATE => {
+                    let expr = t.texto(*id).unwrap_or_default();
+                    match trigger_ri(&expr, "__ri_update_", &tabla_dbc, ri.as_ref(), |r, n| {
+                        r.actualizar(n)
+                    }) {
+                        // Con la clave igual, el trigger no hace nada.
+                        Ok(cascadas) => {
+                            for c in cascadas {
+                                self.bloquear_campo(
+                                    &c.expr_padre,
+                                    format!(
+                                        "cambiarlo propaga el valor a {} (integridad referencial \
+                                         en cascada del DBC), pendiente",
+                                        c.hija
+                                    ),
+                                );
+                            }
+                        }
+                        Err(motivo) => {
+                            let m = format!(
+                                "el DBC tiene trigger de update ({expr}) que VFP ejecutaría y \
+                                 el motor no{motivo}"
+                            );
+                            // Ni DELETE ni RECALL lo disparan (lección 26).
+                            cambios.push(m);
+                        }
+                    }
+                }
+                propiedad::TRIGGER_INSERT => {
                     let m = format!(
-                        "el DBC tiene trigger de update ({}) que VFP ejecutaría y el motor no",
+                        "el DBC tiene trigger de insert ({}) que VFP ejecutaría y el motor no",
                         t.texto(*id).unwrap_or_default()
                     );
-                    cambios.push(m.clone());
-                    // RECALL también cuenta como modificación del registro.
-                    bajas.push(m);
+                    // VFP también lo dispara en RECALL (lección 26).
+                    self.bloqueo_recall = Some(m.clone());
+                    altas.push(m);
                 }
-                propiedad::TRIGGER_INSERT => altas.push(format!(
-                    "el DBC tiene trigger de insert ({}) que VFP ejecutaría y el motor no",
-                    t.texto(*id).unwrap_or_default()
-                )),
-                propiedad::TRIGGER_DELETE => bajas.push(format!(
-                    "el DBC tiene trigger de delete ({}) que VFP ejecutaría y el motor no",
-                    t.texto(*id).unwrap_or_default()
-                )),
+                propiedad::TRIGGER_DELETE => {
+                    let expr = t.texto(*id).unwrap_or_default();
+                    let ri_borrar =
+                        trigger_ri(&expr, "__ri_delete_", &tabla_dbc, ri.as_ref(), |r, n| {
+                            r.borrar(n)
+                        });
+                    let motivo = match ri_borrar {
+                        Ok(cascadas) => {
+                            let mut faltan = Vec::new();
+                            for c in cascadas {
+                                let carpeta = self.tabla.ruta().parent();
+                                match dbc.ruta_tabla(&c.hija) {
+                                    Ok(r) if r.parent() == carpeta => {
+                                        self.cascada_bajas.push((c, r));
+                                    }
+                                    Ok(r) => faltan.push(format!(
+                                        "la tabla {} de la cascada ({}) no está en la carpeta \
+                                         de la tabla",
+                                        c.hija,
+                                        r.display()
+                                    )),
+                                    Err(e) => faltan.push(format!(
+                                        "no se encuentra la tabla {} de la cascada: {e}",
+                                        c.hija
+                                    )),
+                                }
+                            }
+                            if faltan.is_empty() {
+                                None
+                            } else {
+                                self.cascada_bajas.clear();
+                                Some(faltan.join("; "))
+                            }
+                        }
+                        Err(motivo) => Some(format!(
+                            "el DBC tiene trigger de delete ({expr}) que VFP ejecutaría y el \
+                             motor no{motivo}"
+                        )),
+                    };
+                    // Solo el DELETE: RECALL no dispara el trigger de delete.
+                    if motivo.is_some() {
+                        self.bloqueo_borrar = motivo;
+                    }
+                }
                 propiedad::REGLA => {
                     let m = format!(
                         "el DBC tiene regla de registro ({})",
@@ -1161,7 +1273,154 @@ impl Escritor {
         esperado: Option<&Registro>,
         ejecucion: Ejecucion,
     ) -> Resultado<Cambio> {
-        self.marcar(numero, BANDERA_BORRADO, esperado, ejecucion)
+        if self.cascada_bajas.is_empty() {
+            self.marcar(numero, BANDERA_BORRADO, esperado, ejecucion)
+        } else {
+            self.borrar_en_cascada(numero, esperado, ejecucion)
+        }
+    }
+
+    /// `DELETE` con el trigger de integridad referencial del asistente de VFP
+    /// (lección 26): da de baja los hijos vivos con la misma clave en cada
+    /// tabla hija, buscándolos por su tag, y luego el registro. Toma a la vez
+    /// los bloqueos del registro y de todos los hijos; escribe los hijos
+    /// (tabla por tabla, en el orden del código RI) y el registro al final,
+    /// como VFP. El CDX no cambia.
+    fn borrar_en_cascada(
+        &mut self,
+        numero: u32,
+        esperado: Option<&Registro>,
+        ejecucion: Ejecucion,
+    ) -> Resultado<Cambio> {
+        if let Some(m) = &self.bloqueo_borrar {
+            return Err(self.no_permitida(m.clone()));
+        }
+        let (antes_crudo, antes) = self.leer(numero, esperado)?;
+        if antes.borrado {
+            return Ok(Cambio {
+                numero,
+                antes: antes.clone(),
+                despues: antes,
+                escrito: false,
+                cascada: Vec::new(),
+            });
+        }
+        let mut hijas = Vec::new();
+        for (c, ruta) in &self.cascada_bajas {
+            let h = Escritor::abrir(ruta, self.opciones.clone())?;
+            if let Some(m) = h.bloqueo_bajas() {
+                return Err(self.no_permitida(format!(
+                    "la baja en cascada llega a {}, que no admite bajas: {m}",
+                    c.hija
+                )));
+            }
+            if !h.cascada_bajas.is_empty() {
+                return Err(self.no_permitida(format!(
+                    "la baja en cascada llega a {}, que tiene su propia cascada (pendiente)",
+                    c.hija
+                )));
+            }
+            let tag = c.tag_hija.clone().unwrap_or_default();
+            let expresion = h
+                .tabla
+                .indice()?
+                .and_then(|i| i.tag(&tag).map(|t| t.tag.expresion.clone()));
+            if !expresion.is_some_and(|e| e.trim().eq_ignore_ascii_case(&c.expr_hija)) {
+                return Err(self.no_permitida(format!(
+                    "{} no tiene el tag {tag} sobre {} que usa la cascada",
+                    c.hija, c.expr_hija
+                )));
+            }
+            let clave = antes.valor(&c.expr_padre).cloned().ok_or_else(|| {
+                self.no_permitida(format!("no existe el campo {} de la cascada", c.expr_padre))
+            })?;
+            let hijos = hijos_vivos(&h.tabla, &tag, &clave)?;
+            hijas.push((c.hija.clone(), h, tag, clave, hijos));
+        }
+        let mut despues = antes.clone();
+        despues.borrado = true;
+        let cascada: Vec<BajaEnCascada> = hijas
+            .iter()
+            .flat_map(|(nombre, _, _, _, hijos)| {
+                hijos.iter().map(|n| BajaEnCascada {
+                    tabla: nombre.clone(),
+                    numero: *n,
+                })
+            })
+            .collect();
+        if ejecucion == Ejecucion::Simular {
+            return Ok(Cambio {
+                numero,
+                antes,
+                despues,
+                escrito: false,
+                cascada,
+            });
+        }
+
+        // Todos los bloqueos a la vez: el registro y los hijos.
+        let mut pedidos = vec![Pedido {
+            archivo: Arc::clone(&self.archivo),
+            byte: bloqueo::byte_registro(numero),
+            que: format!("el registro {numero}"),
+        }];
+        for (nombre, h, _, _, hijos) in &hijas {
+            for n in hijos {
+                pedidos.push(Pedido {
+                    archivo: Arc::clone(&h.archivo),
+                    byte: bloqueo::byte_registro(*n),
+                    que: format!("el registro {n} de {nombre}"),
+                });
+            }
+        }
+        let _bloqueos = bloqueo::tomar(&pedidos, self.espera_bloqueo)?;
+        for p in &pedidos {
+            p.archivo.asegurar_tamano()?;
+        }
+        // Bajo los bloqueos: el registro y los hijos siguen como se leyeron.
+        if self.releer_crudo(numero)? != antes_crudo {
+            return Err(Error::RegistroCambio {
+                tabla: self.tabla.ruta().to_path_buf(),
+                numero,
+                motivo: "otro proceso escribió el registro mientras se preparaba la baja".into(),
+            });
+        }
+        for (nombre, h, tag, clave, hijos) in &mut hijas {
+            h.tabla.refrescar()?;
+            if hijos_vivos(&h.tabla, tag, clave)? != *hijos {
+                return Err(Error::RegistroCambio {
+                    tabla: self.tabla.ruta().to_path_buf(),
+                    numero,
+                    motivo: format!(
+                        "otro proceso cambió los registros hijos de {nombre} mientras se \
+                         preparaba la baja"
+                    ),
+                });
+            }
+        }
+        let hoy = Local::now().date_naive();
+        for (_, h, _, _, hijos) in &hijas {
+            for n in hijos {
+                h.archivo
+                    .escribir_en(h.tabla.offset(*n), &[BANDERA_BORRADO])?;
+            }
+            if !hijos.is_empty() {
+                h.archivo.sincronizar()?;
+                h.actualizar_fecha(hoy)?;
+            }
+        }
+        self.archivo
+            .escribir_en(self.tabla.offset(numero), &[BANDERA_BORRADO])?;
+        self.archivo.sincronizar()?;
+        self.actualizar_fecha(hoy)?;
+        self.tabla.refrescar()?;
+        Ok(Cambio {
+            numero,
+            antes,
+            despues,
+            escrito: true,
+            cascada,
+        })
     }
 
     /// Recuperación (`RECALL`). Si no estaba borrado no escribe nada.
@@ -1181,8 +1440,13 @@ impl Escritor {
         esperado: Option<&Registro>,
         ejecucion: Ejecucion,
     ) -> Resultado<Cambio> {
-        if let Some(m) = &self.bloqueo_bajas {
-            return Err(self.no_permitida(m.clone()));
+        let bloqueo = if bandera == BANDERA_BORRADO {
+            self.bloqueo_bajas()
+        } else {
+            self.bloqueo_recuperar()
+        };
+        if let Some(m) = bloqueo {
+            return Err(self.no_permitida(m.to_string()));
         }
         let (antes_crudo, antes) = self.leer(numero, esperado)?;
         let mut nuevo = antes_crudo.clone();
@@ -1282,6 +1546,7 @@ impl Escritor {
                 antes,
                 despues,
                 escrito: false,
+                cascada: Vec::new(),
             });
         }
         for m in &memos {
@@ -1309,6 +1574,7 @@ impl Escritor {
             antes,
             despues,
             escrito: true,
+            cascada: Vec::new(),
         })
     }
 
@@ -1382,6 +1648,49 @@ impl Escritor {
 /// Registro nuevo con todos los campos en blanco, como `APPEND BLANK` de VFP
 /// (experimento `docs/vfp/5c_altas.prg`): espacios en C, N, F, D y L; ceros
 /// en I, B, Y, T, los punteros de memo y `_NullFlags`.
+/// Registros vivos de `tabla` con `clave` en el tag `tag`, en orden del
+/// índice: lo que recorre `SEEK` + `SCAN WHILE` con `SET DELETED ON`.
+fn hijos_vivos(tabla: &Tabla, tag: &str, clave: &Valor) -> Resultado<Vec<u32>> {
+    let b = tabla.buscar(
+        crate::indice::Sobre::Tag(tag),
+        &crate::indice::Criterio::Igual(clave.clone()),
+        crate::indice::ModoBusqueda::Indice,
+    )?;
+    Ok(b.registros
+        .iter()
+        .filter(|r| !r.borrado)
+        .map(|r| r.numero)
+        .collect())
+}
+
+/// Cascadas de un trigger del DBC si es exactamente `<prefijo><tabla>()` y
+/// su código es el del asistente RI de VFP 9; si no, el motivo (con `; `
+/// delante) para añadirlo al mensaje de bloqueo.
+fn trigger_ri(
+    expr: &str,
+    prefijo: &str,
+    tabla: &str,
+    ri: Option<&Result<crate::ri::Ri, String>>,
+    buscar: impl for<'r> Fn(&'r crate::ri::Ri, &str) -> Option<&'r crate::ri::Trigger>,
+) -> Result<Vec<crate::ri::Cascada>, String> {
+    let esperado = format!("{prefijo}{tabla}()");
+    if !expr.trim().eq_ignore_ascii_case(&esperado) {
+        return Err(String::new());
+    }
+    match ri {
+        None => Err("; el DBC no tiene procedimientos almacenados".into()),
+        Some(Err(m)) => Err(format!("; {m}")),
+        Some(Ok(r)) => match buscar(r, tabla) {
+            None => Err(format!(
+                "; no está el procedimiento {}",
+                &esperado[..esperado.len() - 2]
+            )),
+            Some(Err(m)) => Err(format!("; {m}")),
+            Some(Ok(c)) => Ok(c.clone()),
+        },
+    }
+}
+
 fn registro_en_blanco(cab: &Cabecera) -> Vec<u8> {
     let mut r = vec![b' '; cab.longitud_registro];
     for c in &cab.campos {

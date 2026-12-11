@@ -8,7 +8,7 @@ use std::time::Duration;
 use madriguera::{Auditoria, Cambio, Configuracion, Ejecucion, Error, Escritor, TratoNulo, Valor};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::valores::{json_a_py, valor_a_py, valor_para_escribir};
 use crate::{configuracion, error_py, AlPy, MadrigueraError};
@@ -209,6 +209,14 @@ fn informe_cambio(
         cambios.set_item(campo, x)?;
     }
     d.set_item("cambios", cambios)?;
+    let cascada = PyList::empty(py);
+    for b in &c.cascada {
+        let x = PyDict::new(py);
+        x.set_item("tabla", &b.tabla)?;
+        x.set_item("recno", b.numero)?;
+        cascada.append(x)?;
+    }
+    d.set_item("cascada", cascada)?;
     Ok(d.unbind())
 }
 
@@ -220,8 +228,9 @@ impl PyEscritor {
         &self.nombre
     }
 
-    /// Qué se puede escribir: `cambios`, `bajas` y `altas` (`True` o
-    /// `{"no": motivo}`), `obligatorios_alta`, `campos_libres` y
+    /// Qué se puede escribir: `cambios`, `bajas`, `recuperar` y `altas`
+    /// (`True` o `{"no": motivo}`), `cascada_bajas`, `obligatorios_alta`,
+    /// `campos_libres` y
     /// `campos_bloqueados` (campo → motivo).
     fn escribible(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let v = self.con(py, |e| Ok(e.escribible()))?;
@@ -230,8 +239,9 @@ impl PyEscritor {
 
     /// Cambia campos del registro `recno`. Con `si_coincide`, solo si el
     /// registro tiene esos valores (si no, `RegistroCambio`). Devuelve
-    /// `{tabla, operacion, recno, aplicar, escrito, borrado, cambios}`;
-    /// `cambios` tiene `{campo: {"antes", "despues"}}` de lo que cambia.
+    /// `{tabla, operacion, recno, aplicar, escrito, borrado, cambios,
+    /// cascada}`; `cambios` tiene `{campo: {"antes", "despues"}}` de lo que
+    /// cambia y `cascada`, `[{"tabla", "recno"}]` de los hijos dados de baja.
     #[pyo3(signature = (recno, valores, *, si_coincide=None, simular=false))]
     fn cambiar(
         &self,

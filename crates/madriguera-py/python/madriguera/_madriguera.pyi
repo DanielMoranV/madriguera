@@ -220,7 +220,10 @@ class Escritor:
         *,
         si_coincide: Optional[dict[str, Escribible]] = None,
         simular: bool = False,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]
+        """DELETE. Si el DBC tiene el trigger de integridad referencial en
+        cascada del asistente de VFP, da de baja también los hijos; el
+        resultado los lista en `cascada` (`[{"tabla", "recno"}]`)."""
     def recuperar(
         self,
         recno: int,

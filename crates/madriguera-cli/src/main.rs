@@ -534,8 +534,19 @@ fn mostrar_escribible(e: &Escritor, json: bool) -> Res<()> {
         Some(m) => println!("cambios          no: {m}"),
     }
     match e.bloqueo_bajas() {
-        None => println!("bajas/recall     sí"),
-        Some(m) => println!("bajas/recall     no: {m}"),
+        None if e.cascada_bajas().next().is_none() => println!("bajas            sí"),
+        None => println!("bajas            sí, en cascada"),
+        Some(m) => println!("bajas            no: {m}"),
+    }
+    for c in e.cascada_bajas() {
+        println!(
+            "  una baja borra también los hijos de {} por {}",
+            c.hija, c.expr_hija
+        );
+    }
+    match e.bloqueo_recuperar() {
+        None => println!("recall           sí"),
+        Some(m) => println!("recall           no: {m}"),
     }
     match e.bloqueo_altas() {
         None => println!("altas            sí"),
@@ -627,7 +638,12 @@ fn escribir(
             }
         }
         Operacion::Borrar | Operacion::Recuperar => {
-            if let Some(m) = e.bloqueo_bajas() {
+            let bloqueo = if op == Operacion::Borrar {
+                e.bloqueo_bajas()
+            } else {
+                e.bloqueo_recuperar()
+            };
+            if let Some(m) = bloqueo {
                 return Err(format!("{tabla}: no se puede {}: {m}", op.nombre()).into());
             }
         }

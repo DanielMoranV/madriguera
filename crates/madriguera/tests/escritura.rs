@@ -892,6 +892,20 @@ fn prop(id: u8, valor: &[u8]) -> Vec<u8> {
 /// DBC con la tabla `docs.dbf` (propiedades dadas) y su campo IMPORTE
 /// (propiedades dadas).
 fn dbc(dir: &Path, tabla: &[(u8, &[u8])], campo_importe: &[(u8, &[u8])]) {
+    dbc_con_codigo(dir, tabla, campo_importe, None, &[]);
+}
+
+/// Propiedades de un objeto del DBC: (id, valor).
+type Props<'a> = &'a [(u8, &'a [u8])];
+
+/// Como [`dbc`], con procedimientos almacenados y otras tablas.
+fn dbc_con_codigo(
+    dir: &Path,
+    tabla: &[(u8, &[u8])],
+    campo_importe: &[(u8, &[u8])],
+    codigo: Option<&str>,
+    otras: &[(&str, Props)],
+) {
     let mut fpt = ConstructorFpt::nuevo(64);
     let mut blob_tabla = prop(2, &[1]);
     blob_tabla.extend(prop(1, b"docs.dbf\0"));
@@ -904,21 +918,38 @@ fn dbc(dir: &Path, tabla: &[(u8, &[u8])], campo_importe: &[(u8, &[u8])]) {
         blob_campo.extend(prop(*id, v));
     }
     let b_campo = fpt.agregar(1, &blob_campo);
+    let b_codigo = codigo.map_or(0, |c| fpt.agregar(1, c.as_bytes()));
+    let b_otras: Vec<u32> = otras
+        .iter()
+        .map(|(nombre, props)| {
+            let mut blob = prop(2, &[1]);
+            blob.extend(prop(1, format!("{nombre}.dbf\0").as_bytes()));
+            for (id, v) in *props {
+                blob.extend(prop(*id, v));
+            }
+            fpt.agregar(1, &blob)
+        })
+        .collect();
     fpt.escribir(dir, "datos.dct");
-    let fila = |id: i32, padre: i32, tipo: &str, nombre: &str, bloque: u32| {
+    let fila = |id: i32, padre: i32, tipo: &str, nombre: &str, bloque: u32, codigo: u32| {
         (
             id.to_le_bytes(),
             padre.to_le_bytes(),
             tipo.to_string(),
             nombre.to_string(),
             bloque.to_le_bytes(),
+            codigo.to_le_bytes(),
         )
     };
-    let filas = [
-        fila(1, 1, "Database", "Database", 0),
-        fila(2, 1, "Table", "docs", b_tabla),
-        fila(3, 2, "Field", "importe", b_campo),
+    let mut filas = vec![
+        fila(1, 1, "Database", "Database", 0, 0),
+        fila(2, 1, "Database", "StoredProceduresSource", 0, b_codigo),
+        fila(3, 1, "Table", "docs", b_tabla, 0),
+        fila(4, 3, "Field", "importe", b_campo, 0),
     ];
+    for (i, ((nombre, _), b)) in otras.iter().zip(&b_otras).enumerate() {
+        filas.push(fila(5 + i as i32, 1, "Table", nombre, *b, 0));
+    }
     let mut d = ConstructorDbf::vfp()
         .campo("OBJECTID", b'I', 4, 0)
         .campo("PARENTID", b'I', 4, 0)
@@ -928,7 +959,7 @@ fn dbc(dir: &Path, tabla: &[(u8, &[u8])], campo_importe: &[(u8, &[u8])]) {
         .campo("CODE", b'M', 4, 0)
         .campo("RIINFO", b'C', 6, 0)
         .campo("USER", b'M', 4, 0);
-    for (id, padre, tipo, nombre, bloque) in &filas {
+    for (id, padre, tipo, nombre, bloque, codigo) in &filas {
         d = d.registro(
             b' ',
             &[
@@ -937,7 +968,7 @@ fn dbc(dir: &Path, tabla: &[(u8, &[u8])], campo_importe: &[(u8, &[u8])]) {
                 tipo.as_bytes(),
                 nombre.as_bytes(),
                 bloque,
-                &[0; 4],
+                codigo,
                 b"",
                 &[0; 4],
             ],
@@ -1546,4 +1577,229 @@ fn auditoria_una_linea_por_escritura() {
     assert_eq!(lineas[0]["cliente"], "laravel");
     assert!(lineas[0]["fecha"].is_string());
     assert!(lineas[1].get("cliente").is_none());
+}
+
+/// Código RI del asistente: `docs` borra y actualiza en cascada `hijo` por
+/// NOMBRE.
+fn codigo_ri() -> String {
+    let c = |tag: Option<&str>| madriguera::ri::Cascada {
+        hija: "hijo".into(),
+        tag_hija: tag.map(Into::into),
+        expr_padre: "NOMBRE".into(),
+        expr_hija: "NOMBRE".into(),
+    };
+    madriguera::ri::generar(
+        "DATOS",
+        &[madriguera::ri::TriggersTabla {
+            tabla: "docs".into(),
+            borrar: Some(vec![c(Some("nombre"))]),
+            actualizar: Some(vec![c(None)]),
+        }],
+    )
+}
+
+const TRIGGERS_RI: &[(u8, &[u8])] = &[(16, b"__ri_delete_docs()\0"), (15, b"__ri_update_docs()\0")];
+
+#[test]
+fn ri_del_asistente_permite_cambios_sin_clave_y_recall() {
+    let (e, _) = entorno_cascada(&[], "NOMBRE");
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_cambios().is_none(), "{:?}", w.bloqueo_cambios());
+    assert!(w.campos_bloqueados()["NOMBRE"].contains("hijo"));
+    assert!(w.bloqueo_recuperar().is_none());
+    let c: Vec<_> = w.cascada_bajas().collect();
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].hija, "hijo");
+    assert!(
+        w.cambiar(1, &[("IMPORTE", numero("2"))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+    sin_permiso(w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar));
+    assert!(!w.recuperar(1, None, Ejecucion::Aplicar).unwrap().escrito);
+}
+
+#[test]
+fn ri_modificado_sigue_bloqueando() {
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    let codigo = codigo_ri().replacen("IF lcParentID<>lcOldParentID", "IF .T.", 1);
+    dbc_con_codigo(&e.carpeta(), TRIGGERS_RI, &[], Some(&codigo), &[]);
+    let mut w = e.abrir("docs");
+    let m = sin_permiso(w.cambiar(1, &[("IMPORTE", numero("2"))], None, Ejecucion::Aplicar));
+    assert!(m.contains("no es el del asistente"), "{m}");
+    // VFP no dispara el trigger de update en DELETE ni en RECALL.
+    assert!(w.bloqueo_recuperar().is_none());
+
+    // Trigger con otro nombre que el del procedimiento.
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    dbc_con_codigo(
+        &e.carpeta(),
+        &[(15, b"__ri_update_docs() AND .T.\0")],
+        &[],
+        Some(&codigo_ri()),
+        &[],
+    );
+    assert!(e.abrir("docs").bloqueo_cambios().is_some());
+}
+
+/// `hijo.dbf` del DBC, con tag NOMBRE: ANA en 1, 3 (borrado) y 4; LUIS en 2
+/// y 5.
+fn tabla_hija(dir: &Path, expresion: &str) -> PathBuf {
+    let mut t = ConstructorDbf::vfp()
+        .campo("NOMBRE", b'C', 10, 0)
+        .campo("LIN", b'N', 3, 0);
+    for (b, n, l) in [
+        (b' ', "ANA", "  1"),
+        (b' ', "LUIS", "  1"),
+        (b'*', "ANA", "  9"),
+        (b' ', "ANA", "  2"),
+        (b' ', "LUIS", "  2"),
+    ] {
+        t = t.registro(b, &[n.as_bytes(), l.as_bytes()]);
+    }
+    t.flags = TABLA_DBC | TABLA_CDX;
+    t.backlink = Some("datos.dbc".into());
+    let ruta = t.escribir(dir, "hijo.dbf");
+    let mut tag = TagDef::nuevo("NOMBRE", expresion, 10, b' ');
+    for (k, r) in [("ANA", 1), ("ANA", 3), ("ANA", 4), ("LUIS", 2), ("LUIS", 5)] {
+        tag = tag.entrada(k.as_bytes(), r);
+    }
+    ConstructorCdx::nuevo(5).tag(tag).escribir(dir, "hijo.cdx");
+    ruta
+}
+
+/// `docs` (ANA) con los triggers RI del asistente y su hija `hijo`.
+fn entorno_cascada(props_hija: &[(u8, &[u8])], expresion_tag: &str) -> (Entorno, PathBuf) {
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    let hijo = tabla_hija(&e.carpeta(), expresion_tag);
+    dbc_con_codigo(
+        &e.carpeta(),
+        TRIGGERS_RI,
+        &[],
+        Some(&codigo_ri()),
+        &[("hijo", props_hija)],
+    );
+    (e, hijo)
+}
+
+fn banderas(ruta: &Path) -> String {
+    let t = Tabla::abrir(ruta).unwrap();
+    (1..=t.cabecera().registros_cabecera)
+        .map(|n| {
+            if t.registro(n).unwrap().borrado {
+                '*'
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn baja_en_cascada() {
+    let (e, hijo) = entorno_cascada(&[], "NOMBRE");
+    let docs = e.carpeta().join("docs.dbf");
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_bajas().is_none(), "{:?}", w.bloqueo_bajas());
+    let (antes_docs, antes_hijo) = (std::fs::read(&docs).unwrap(), std::fs::read(&hijo).unwrap());
+
+    let c = w.borrar(1, None, Ejecucion::Simular).unwrap();
+    assert!(!c.escrito);
+    let esperado = vec![
+        madriguera::BajaEnCascada {
+            tabla: "hijo".into(),
+            numero: 1,
+        },
+        madriguera::BajaEnCascada {
+            tabla: "hijo".into(),
+            numero: 4,
+        },
+    ];
+    assert_eq!(c.cascada, esperado);
+    assert_eq!(std::fs::read(&docs).unwrap(), antes_docs);
+    assert_eq!(std::fs::read(&hijo).unwrap(), antes_hijo);
+
+    let c = w.borrar(1, None, Ejecucion::Aplicar).unwrap();
+    assert!(c.escrito && c.despues.borrado);
+    assert_eq!(c.cascada, esperado);
+    let informe = c.informe("prueba.docs", "borrar", true);
+    assert_eq!(informe["cascada"][1]["recno"], 4);
+    assert_eq!(banderas(&docs), "*");
+    assert_eq!(banderas(&hijo), "*.**.");
+    // Solo cambian las banderas (y la fecha de la cabecera): el CDX no.
+    let despues = std::fs::read(&hijo).unwrap();
+    let t = Tabla::abrir(&hijo).unwrap();
+    let cab = t.cabecera();
+    let off = |n: usize| cab.longitud_cabecera + (n - 1) * cab.longitud_registro;
+    let mut cambiados = bytes_distintos(&antes_hijo, &despues);
+    cambiados.retain(|&b| !(1..4).contains(&b));
+    assert_eq!(cambiados, vec![off(1), off(4)]);
+    let i = t.indice().unwrap().unwrap();
+    assert!(i
+        .validar(&t, i.tag("NOMBRE").unwrap(), 5)
+        .unwrap()
+        .correcto());
+
+    // Ya borrado: no hace nada.
+    let c = w.borrar(1, None, Ejecucion::Aplicar).unwrap();
+    assert!(!c.escrito && c.cascada.is_empty());
+    // RECALL no recupera los hijos (como VFP).
+    assert!(w.recuperar(1, None, Ejecucion::Aplicar).unwrap().escrito);
+    assert_eq!(banderas(&hijo), "*.**.");
+}
+
+#[test]
+fn baja_en_cascada_respeta_los_bloqueos_de_los_hijos() {
+    use madriguera::bloqueo::byte_registro;
+    let (e, hijo) = entorno_cascada(&[], "NOMBRE");
+    let docs = e.carpeta().join("docs.dbf");
+    let mut w = e.abrir("docs");
+    w.esperar_bloqueos(std::time::Duration::from_millis(50));
+    let (antes_docs, antes_hijo) = (std::fs::read(&docs).unwrap(), std::fs::read(&hijo).unwrap());
+    let otro = OtroUsuario::de(&hijo);
+    otro.bloquear(byte_registro(4));
+    bloqueado(w.borrar(1, None, Ejecucion::Aplicar), "registro 4 de hijo");
+    assert_eq!(std::fs::read(&docs).unwrap(), antes_docs, "nada escrito");
+    assert_eq!(std::fs::read(&hijo).unwrap(), antes_hijo, "nada escrito");
+    otro.soltar(byte_registro(4));
+    // Un bloqueo de un hijo que no se borra no estorba.
+    otro.bloquear(byte_registro(2));
+    assert!(w.borrar(1, None, Ejecucion::Aplicar).unwrap().escrito);
+    otro.soltar(byte_registro(2));
+    assert!(otro.todo_libre());
+    assert!(OtroUsuario::de(&docs).todo_libre());
+}
+
+#[test]
+fn baja_en_cascada_que_no_se_puede_seguir() {
+    // La hija tiene su propia cascada.
+    let (e, _) = entorno_cascada(&[(16, b"__ri_delete_hijo()\0")], "NOMBRE");
+    let m = sin_permiso(e.abrir("docs").borrar(1, None, Ejecucion::Aplicar));
+    assert!(m.contains("hijo"), "{m}");
+    // El tag de la hija no es el del código RI.
+    let (e, _) = entorno_cascada(&[], "UPPER(NOMBRE)");
+    let m = sin_permiso(e.abrir("docs").borrar(1, None, Ejecucion::Aplicar));
+    assert!(m.contains("tag"), "{m}");
+    // La hija no existe.
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    dbc_con_codigo(&e.carpeta(), TRIGGERS_RI, &[], Some(&codigo_ri()), &[]);
+    let w = e.abrir("docs");
+    assert!(w.bloqueo_bajas().unwrap().contains("hijo"));
+    assert!(w.bloqueo_recuperar().is_none());
+}
+
+#[test]
+fn trigger_de_insert_bloquea_recall() {
+    let e = Entorno::nuevo();
+    tabla_en_dbc(&e.carpeta());
+    dbc(&e.carpeta(), &[(14, b"alta()\0")], &[]);
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_bajas().is_none());
+    assert!(w.borrar(1, None, Ejecucion::Aplicar).unwrap().escrito);
+    let m = sin_permiso(w.recuperar(1, None, Ejecucion::Aplicar));
+    assert!(m.contains("insert"), "{m}");
 }

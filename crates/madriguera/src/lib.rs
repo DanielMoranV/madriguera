@@ -34,6 +34,7 @@ pub mod expr;
 pub mod fuentes;
 pub mod indice;
 pub mod memo;
+pub mod ri;
 
 pub use auditoria::Auditoria;
 pub use cdx::Control;
@@ -41,6 +42,6 @@ pub use codepage::Codepage;
 pub use dbc::Dbc;
 pub use dbf::{OpcionesApertura, Registro, Tabla, Valor};
 pub use error::{Error, Resultado};
-pub use escritura::{Alta, Cambio, Ejecucion, Escritor, TratoNulo};
+pub use escritura::{Alta, BajaEnCascada, Cambio, Ejecucion, Escritor, TratoNulo};
 pub use fuentes::Configuracion;
 pub use indice::{Busqueda, Criterio, Indice, ModoBusqueda, Sobre, Via};

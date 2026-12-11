@@ -14,7 +14,9 @@ use crate::escritura::{Alta, Cambio, Escritor};
 
 impl Cambio {
     /// `{tabla, operacion, recno, aplicar, escrito, borrado: {antes, despues},
-    /// cambios: {CAMPO: {antes, despues}}}`, solo con los campos que cambian.
+    /// cambios: {CAMPO: {antes, despues}}, cascada: [{tabla, recno}]}`, solo
+    /// con los campos que cambian; `cascada`, los hijos dados de baja por la
+    /// integridad referencial del DBC.
     pub fn informe(&self, tabla: &str, operacion: &str, aplicar: bool) -> Value {
         let cambios: Map<String, Value> = self
             .diferencias()
@@ -29,6 +31,11 @@ impl Cambio {
             "escrito": self.escrito,
             "borrado": { "antes": self.antes.borrado, "despues": self.despues.borrado },
             "cambios": cambios,
+            "cascada": self
+                .cascada
+                .iter()
+                .map(|b| json!({ "tabla": b.tabla, "recno": b.numero }))
+                .collect::<Vec<_>>(),
         })
     }
 }
@@ -53,7 +60,8 @@ impl Alta {
 }
 
 impl Escritor {
-    /// Qué se puede escribir en la tabla: `{tabla, cambios, bajas, altas}`
+    /// Qué se puede escribir en la tabla: `{tabla, cambios, bajas, recuperar,
+    /// altas}`
     /// (`true` o `{"no": motivo}`), `obligatorios_alta`, `campos_libres` y
     /// `campos_bloqueados` (campo → motivo).
     pub fn escribible(&self) -> Value {
@@ -74,6 +82,11 @@ impl Escritor {
             "tabla": self.tabla().ruta().display().to_string(),
             "cambios": permiso(self.bloqueo_cambios()),
             "bajas": permiso(self.bloqueo_bajas()),
+            "recuperar": permiso(self.bloqueo_recuperar()),
+            "cascada_bajas": self
+                .cascada_bajas()
+                .map(|c| format!("{} por {}", c.hija, c.expr_hija))
+                .collect::<Vec<_>>(),
             "altas": permiso(self.bloqueo_altas()),
             "obligatorios_alta": self.obligatorios_alta(),
             "campos_libres": libres,

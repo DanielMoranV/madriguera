@@ -259,7 +259,10 @@ Cada petición toma los mismos bloqueos que Visual FoxPro 9, escribe y los
 suelta, así que se puede escribir con FoxPro trabajando en la misma tabla.
 Mantiene el CDX y los memos como VFP. Lo que el motor aún no sabe mantener
 (tags `FOR`, `UNIQUE` o descendentes, triggers y reglas del DBC, campos
-general) se rechaza con `422 escritura_no_permitida` sin escribir nada;
+general) se rechaza con `422 escritura_no_permitida` sin escribir nada. Los
+triggers de integridad referencial del asistente de VFP sí se siguen: una
+baja da de baja también los registros hijos de las tablas de la misma
+fuente, y la respuesta los lista en `cascada`;
 `GET …/escribible` dice de antemano qué campos y operaciones se pueden usar.
 En Linux, la carpeta tiene que estar montada con `cache=none`
 (`docs/LECCIONES.md`, 20m): si no, el servidor rechaza la escritura.
@@ -283,7 +286,7 @@ registro entero en lugar de `cambios` y `borrado`):
 ```json
 {"tabla": "pruebas.sc0011", "operacion": "cambiar", "recno": 12, "aplicar": true, "escrito": true,
  "borrado": {"antes": false, "despues": false},
- "cambios": {"TELEFONO": {"antes": "", "despues": "600123123"}}}
+ "cambios": {"TELEFONO": {"antes": "", "despues": "600123123"}}, "cascada": []}
 ```
 
 - **Se aplica por omisión.** Con `"simular": true` se calcula la respuesta

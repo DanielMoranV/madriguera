@@ -103,6 +103,7 @@ def test_borrar_y_recuperar(entorno):
     with mg.abrir_escritura("prueba.tipos", config=config) as e:
         r = e.borrar(3)
         assert r["borrado"] == {"antes": False, "despues": True}
+        assert r["cascada"] == []
         assert leer(config, "tipos", 3)["_deleted"] is True
         e.recuperar(3)
     assert leer(config, "tipos", 3)["_deleted"] is False
