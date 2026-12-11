@@ -42,6 +42,9 @@ class ValorNoValido(MadrigueraError):
 class RegistroCambio(MadrigueraError):
     """El registro no tiene los valores de `si_coincide`."""
 
+class RelacionInvalida(MadrigueraError):
+    """La relación no existe, está mal declarada o no se puede seguir."""
+
 class Invalido:
     """Valor que no se pudo interpretar; es falso en contexto booleano."""
     @property
@@ -111,6 +114,24 @@ class Configuracion:
         recorte: Optional[Recorte] = None,
         memo: Optional[bool] = None,
     ) -> "Tabla": ...
+    def relaciones(self, objetivo: str) -> list[dict[str, Any]]:
+        """Relaciones de `fuente` o `fuente.tabla`: `nombre`, `padre` y `hija`
+        (`fuente`, `tabla`, `clave`, `tag`) y `origen` ("dbc", "ri" o
+        "declarada")."""
+    def hijos(
+        self, tabla: str, recno: int, relacion: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        """Hijos vivos del registro, por relación: `relacion`, `tabla`,
+        `clave` y `busqueda` (`Busqueda`)."""
+    def padre(
+        self, tabla: str, recno: int, relacion: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        """Padre vivo del registro; como `hijos`."""
+    def validar_relaciones(
+        self, fuente: str, relacion: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        """Hijos vivos sin padre vivo, por relación: `correcta`, `hijos`,
+        `sin_padre`, `sin_clave` y `ejemplos` (`(recno, clave)`)."""
 
 class Tabla:
     @property

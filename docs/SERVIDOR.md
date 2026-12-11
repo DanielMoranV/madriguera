@@ -148,6 +148,9 @@ extensión y sin distinguir mayúsculas.
 | `PATCH …/{tabla}/registros/{n}` | Cambio de campos. |
 | `POST …/{tabla}/registros/{n}/borrar` | Baja lógica (`DELETE`). |
 | `POST …/{tabla}/registros/{n}/recuperar` | Quita la marca de borrado (`RECALL`). |
+| `GET …/{tabla}/relaciones` | Relaciones de la tabla (del DBC, del código RI y declaradas). |
+| `GET …/{tabla}/registros/{n}/hijos` | Hijos vivos del registro, por relación: `relacion`, `limite`, `campos`. |
+| `GET …/{tabla}/registros/{n}/padre` | Padre vivo del registro; como `hijos`. |
 
 ### Registros
 
@@ -231,6 +234,30 @@ carpeta compartida), la respuesta se **corta** y el cliente ve una descarga
 incompleta, nunca un archivo truncado que parezca bueno. Una exportación
 ocupa una de las `max_concurrentes` consultas mientras dura; si el cliente se
 desconecta, se detiene.
+
+### Relaciones
+
+Un cliente solo ve una relación si tiene acceso a las fuentes de los dos
+extremos y ninguna de las dos claves usa un campo que tenga oculto; las
+demás no existen para él (`404 relacion_inexistente` si las pide por
+nombre). Los registros devueltos ocultan los mismos campos que en el resto
+de rutas.
+
+```bash
+curl "$URL/fuentes/ventas/tablas/clientes/registros/12/hijos?relacion=cliente_pedidos" -H "Authorization: Bearer $TOKEN"
+```
+
+```json
+{"recno": 12, "grupos": [
+  {"relacion": {"nombre": "cliente_pedidos", "origen": "declarada",
+                "padre": {"fuente": "ventas", "tabla": "clientes", "clave": "ID_CLI", "tag": null},
+                "hija": {"fuente": "ventas", "tabla": "pedidos", "clave": "ID_CLI", "tag": null}},
+   "tabla": "ventas.pedidos", "clave": "C0012", "via": "indice", "tag": "ID_CLI", "motivo": null,
+   "total": 2, "truncado": false, "registros": [{"_recno": 40, "_deleted": false, "ID_CLI": "C0012"}]}]}
+```
+
+Sin `relacion`, hay un grupo por cada relación en la que la tabla es padre
+(en `hijos`) o hija (en `padre`).
 
 ### Escritura
 
@@ -318,10 +345,10 @@ registro entero en lugar de `cambios` y `borrado`):
 
 | Código HTTP | `error` |
 |---|---|
-| 400 | `peticion_invalida`, `busqueda_invalida`, `expresion_no_soportada`, `valor_no_valido` |
+| 400 | `peticion_invalida`, `busqueda_invalida`, `expresion_no_soportada`, `valor_no_valido`, `relacion_invalida` |
 | 401 | `no_autenticado` |
 | 403 | `sin_permiso`, `sin_permiso_escritura` |
-| 404 | `fuente_inexistente`, `no_encontrado`, `registro_inexistente`, `sin_indice`, `tag_inexistente`, `ruta_inexistente` |
+| 404 | `fuente_inexistente`, `no_encontrado`, `registro_inexistente`, `sin_indice`, `tag_inexistente`, `ruta_inexistente`, `relacion_inexistente` |
 | 409 | `nombre_ambiguo` (dos archivos que solo difieren en mayúsculas), `registro_cambio` |
 | 422 | `escritura_no_permitida` |
 | 500 | `indice_invalido`, `indice_inconsistente`, `datos_invalidos`, `auditoria` (se escribió pero no se pudo anotar), `interno` |

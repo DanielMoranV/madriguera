@@ -54,6 +54,18 @@ pub fn app(estado: Arc<Estado>) -> Router {
             "/fuentes/{fuente}/tablas/{tabla}/buscar",
             get(buscar).post(buscar_varios),
         )
+        .route(
+            "/fuentes/{fuente}/tablas/{tabla}/relaciones",
+            get(crate::relaciones::relaciones),
+        )
+        .route(
+            "/fuentes/{fuente}/tablas/{tabla}/registros/{numero}/hijos",
+            get(crate::relaciones::hijos),
+        )
+        .route(
+            "/fuentes/{fuente}/tablas/{tabla}/registros/{numero}/padre",
+            get(crate::relaciones::padre),
+        )
         .route("/fuentes/{fuente}/tablas/{tabla}/indices", get(indices))
         .route("/fuentes/{fuente}/tablas/{tabla}/validar", get(validar))
         .route(
@@ -274,7 +286,7 @@ fn modo(texto: Option<&str>) -> Res<ModoBusqueda> {
     })
 }
 
-fn via_json(via: &Via) -> (Value, Value, Value) {
+pub(crate) fn via_json(via: &Via) -> (Value, Value, Value) {
     match via {
         Via::Indice { tag } => (json!("indice"), json!(tag), Value::Null),
         Via::Verificada { tag } => (json!("verificada"), json!(tag), Value::Null),

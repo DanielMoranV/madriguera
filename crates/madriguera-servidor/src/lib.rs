@@ -12,6 +12,7 @@ pub mod error;
 mod escritura;
 pub mod estado;
 mod exportar;
+mod relaciones;
 #[cfg(feature = "sql")]
 pub mod sql;
 mod vista;

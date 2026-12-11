@@ -26,7 +26,7 @@ pub struct Estado {
 }
 
 /// Nombre de tabla aceptable en una URL: sin separadores de carpeta.
-fn nombre_valido(nombre: &str) -> bool {
+pub(crate) fn nombre_valido(nombre: &str) -> bool {
     !nombre.is_empty()
         && nombre != "."
         && nombre != ".."

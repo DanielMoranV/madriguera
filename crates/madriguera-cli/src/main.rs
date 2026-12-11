@@ -10,8 +10,8 @@ use madriguera::dbf::{Campo, Registro, Tabla};
 use madriguera::expr::Tipo;
 use madriguera::indice::{valor_desde_texto, InformeValidacion, TagIndice};
 use madriguera::{
-    Auditoria, Codepage, Configuracion, Criterio, Ejecucion, Escritor, ModoBusqueda,
-    OpcionesApertura, Sobre, Valor, Via,
+    Auditoria, Codepage, Configuracion, Criterio, Direccion, Ejecucion, Escritor, ModoBusqueda,
+    OpcionesApertura, Relacion, Sobre, Valor, Via,
 };
 use serde_json::{json, Map, Value};
 
@@ -108,6 +108,47 @@ enum Comando {
         /// Máximo de discrepancias detalladas por tag.
         #[arg(long, default_value_t = 10)]
         detalle: usize,
+    },
+    /// Lista las relaciones de una fuente o de una tabla (`fuente.tabla`):
+    /// las del DBC, las del código de integridad referencial y las declaradas
+    /// con [[relacion]] en la configuración.
+    Relaciones {
+        /// `fuente` o `fuente.tabla`.
+        objetivo: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Registros hijos de un registro, por sus relaciones.
+    Hijos {
+        /// `fuente.tabla` del registro padre.
+        tabla: String,
+        #[arg(long)]
+        recno: u32,
+        /// Solo esta relación (por omisión, todas en las que la tabla es padre).
+        #[arg(long)]
+        relacion: Option<String>,
+        #[arg(long, value_enum, default_value_t = FormatoSalida::Jsonl)]
+        formato: FormatoSalida,
+    },
+    /// Registro padre de un registro, por sus relaciones.
+    Padre {
+        /// `fuente.tabla` del registro hijo.
+        tabla: String,
+        #[arg(long)]
+        recno: u32,
+        /// Solo esta relación (por omisión, todas en las que la tabla es hija).
+        #[arg(long)]
+        relacion: Option<String>,
+        #[arg(long, value_enum, default_value_t = FormatoSalida::Jsonl)]
+        formato: FormatoSalida,
+    },
+    /// Comprueba las relaciones contra los datos: cuenta los hijos vivos sin
+    /// padre vivo. Sale con error si hay alguno.
+    ValidarRelaciones {
+        fuente: String,
+        /// Solo esta relación.
+        #[arg(long)]
+        relacion: Option<String>,
     },
     /// Lista las fuentes configuradas y, opcionalmente, sus tablas.
     Fuentes {
@@ -387,6 +428,51 @@ fn ejecutar(cli: Cli) -> Res<()> {
         } => {
             let t = abrir(&tabla, config.as_ref(), codepage)?;
             validar_indice(&t, tag.as_deref(), detalle)?;
+        }
+        Comando::Relaciones { objetivo, json } => {
+            let cfg = config_obligatoria(config)?;
+            let rels = if objetivo.contains('.') {
+                cfg.relaciones_de(&objetivo)?
+            } else {
+                cfg.relaciones(&objetivo)?
+            };
+            mostrar_relaciones(&rels, json)?;
+        }
+        Comando::Hijos {
+            tabla,
+            recno,
+            relacion,
+            formato,
+        } => {
+            let cfg = config_obligatoria(config)?;
+            navegar(
+                &cfg,
+                &tabla,
+                recno,
+                Direccion::Hijos,
+                relacion.as_deref(),
+                formato,
+            )?;
+        }
+        Comando::Padre {
+            tabla,
+            recno,
+            relacion,
+            formato,
+        } => {
+            let cfg = config_obligatoria(config)?;
+            navegar(
+                &cfg,
+                &tabla,
+                recno,
+                Direccion::Padre,
+                relacion.as_deref(),
+                formato,
+            )?;
+        }
+        Comando::ValidarRelaciones { fuente, relacion } => {
+            let cfg = config_obligatoria(config)?;
+            validar_relaciones(&cfg, &fuente, relacion.as_deref())?;
         }
         Comando::Fuentes { tablas } => {
             let Some(cfg) = config else {
@@ -1260,6 +1346,109 @@ fn valor_csv(v: &Valor) -> String {
         Valor::FechaHora(f) => f.format("%Y-%m-%dT%H:%M:%S%.3f").to_string(),
         Valor::Binario(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
+}
+
+fn config_obligatoria(config: Option<Configuracion>) -> Res<Configuracion> {
+    config.ok_or_else(|| "no hay archivo de configuración (usar --config o madriguera.toml)".into())
+}
+
+fn relacion_json(r: &Relacion) -> Value {
+    let extremo = |e: &madriguera::relaciones::Extremo| json!({ "fuente": e.fuente, "tabla": e.tabla, "clave": e.clave, "tag": e.tag });
+    let mut v = json!({
+        "nombre": r.nombre,
+        "padre": extremo(&r.padre),
+        "hija": extremo(&r.hija),
+        "origen": r.origen.nombre(),
+    });
+    if let madriguera::relaciones::Origen::Dbc { riinfo } = &r.origen {
+        v["riinfo"] = json!(riinfo);
+    }
+    v
+}
+
+fn mostrar_relaciones(rels: &[Relacion], json: bool) -> Res<()> {
+    if json {
+        let v: Vec<Value> = rels.iter().map(relacion_json).collect();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    if rels.is_empty() {
+        println!("sin relaciones");
+    }
+    for r in rels {
+        println!(
+            "{:<28} {:<10} {} → {}",
+            r.nombre,
+            r.origen.nombre(),
+            r.padre,
+            r.hija
+        );
+    }
+    Ok(())
+}
+
+fn navegar(
+    cfg: &Configuracion,
+    tabla: &str,
+    recno: u32,
+    direccion: Direccion,
+    relacion: Option<&str>,
+    formato: FormatoSalida,
+) -> Res<()> {
+    let inicio = Instant::now();
+    let grupos = cfg.relacionados(tabla, recno, direccion, relacion)?;
+    if grupos.is_empty() {
+        eprintln!("{tabla} no tiene relaciones en esa dirección");
+    }
+    for g in grupos {
+        let t = cfg.abrir(&g.tabla)?;
+        let total = g.busqueda.registros.len();
+        escribir_registros(&t, g.busqueda.registros.into_iter().map(Ok), formato)?;
+        let via = match &g.busqueda.via {
+            Via::Indice { tag } => format!("índice (tag {tag})"),
+            Via::Verificada { tag } => format!("índice verificado (tag {tag})"),
+            Via::Recorrido { motivo } => format!("recorrido: {motivo}"),
+        };
+        eprintln!(
+            "{}: {total} registros de {} con clave {} por {via}",
+            g.relacion.nombre,
+            g.tabla,
+            texto_valor(&g.clave)
+        );
+    }
+    eprintln!("en {:.2?}", inicio.elapsed());
+    Ok(())
+}
+
+fn texto_valor(v: &Valor) -> String {
+    match v {
+        Valor::Texto(s) => format!("{s:?}"),
+        otro => serde_json::to_string(otro).unwrap_or_else(|_| format!("{otro:?}")),
+    }
+}
+
+fn validar_relaciones(cfg: &Configuracion, fuente: &str, relacion: Option<&str>) -> Res<()> {
+    let mut fallos = 0;
+    for c in cfg.comprobar_relaciones(fuente, relacion)? {
+        let estado = if c.correcta() { "OK" } else { "FALLA" };
+        println!(
+            "{:<28} {estado:<6} {} hijos, {} sin padre, {} con la clave en blanco  [{} → {}]",
+            c.relacion.nombre, c.hijos, c.sin_padre, c.sin_clave, c.relacion.padre, c.relacion.hija
+        );
+        if !c.correcta() {
+            fallos += 1;
+            let ejemplos: Vec<String> = c
+                .ejemplos
+                .iter()
+                .map(|(n, k)| format!("{n} ({k:?})"))
+                .collect();
+            println!("{:<28} sin padre, p. ej.: {}", "", ejemplos.join(", "));
+        }
+    }
+    if fallos > 0 {
+        return Err(format!("{fallos} relaciones con hijos sin padre").into());
+    }
+    Ok(())
 }
 
 fn listar_fuentes(cfg: &Configuracion, con_tablas: bool) -> Res<()> {

@@ -63,6 +63,7 @@ impl From<Error> for ErrorApi {
             }
             Error::ValorNoValido { .. } => (StatusCode::BAD_REQUEST, "valor_no_valido"),
             Error::Auditoria { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "auditoria"),
+            Error::Relacion(_) => (StatusCode::BAD_REQUEST, "relacion_invalida"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "interno"),
         };
         Self::nuevo(estado, codigo, m)

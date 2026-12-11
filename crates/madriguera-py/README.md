@@ -13,6 +13,10 @@ with madriguera.abrir("/datos/clientes.dbf") as t:
 # Escritura, solo en fuentes de pruebas de una configuración:
 with madriguera.abrir_escritura("pruebas.clientes", config="madriguera.toml") as e:
     e.cambiar(12, {"TELEFONO": "600123123"})
+
+# Relaciones (del DBC, del código RI o declaradas con [[relacion]]):
+for g in madriguera.hijos("ventas.clientes", 12, config="madriguera.toml"):
+    print(g["tabla"], g["busqueda"].registros)
 ```
 
 Documentación completa en el README del repositorio.

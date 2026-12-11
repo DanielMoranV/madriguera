@@ -520,6 +520,36 @@ Sisclin.
 - **Pendiente:** una baja en cascada con VFP trabajando a la vez en las
   hijas (probado solo con bloqueos simulados en las pruebas).
 
+### 27. Relaciones: el objeto `Relation` cuelga de la hija
+
+Medido en los DBC de Sisclin y Sislab.
+
+- **Formato:** el `PARENTID` de un objeto `Relation` es la tabla **hija**.
+  Propiedad 13: tag de la hija; 18: nombre de la tabla padre; 19: tag del
+  padre. `RIINFO` son tres letras (update, delete, insert: `C`, `R` o `I`).
+  Las relaciones borradas siguen en el DBC con la marca de borrado: en
+  Sisclin, la de `sc0019 → sc0020`.
+- **Pocas y distintas del código:** Sisclin tiene 4 relaciones vivas y
+  Sislab ninguna. Las cascadas del código RI (lección 26), como
+  `sc0011 → sc0012`, no tienen objeto `Relation`. Sislab y los vínculos
+  entre sistemas solo se pueden declarar a mano.
+- **Tags compuestos:** `sc0015 → sc0016` une `num_bol` con el tag
+  `num_bol+cod_ser` de la hija. VFP sigue la relación con `SEEK` y
+  `SET EXACT OFF`: busca la clave del padre como prefijo, y del hijo al
+  padre basta el principio de la clave.
+- **Los puentes entre sistemas no guardan la clave igual:** la guía de
+  laboratorio de Sisclin (`sc00l01.CI_GC`) guarda el número de orden sin
+  ceros a la izquierda (`193398`), y Sislab (`SC0020.NUM_DOC`) con diez
+  cifras (`0000193398`). Por eso una clave declarada puede ser una
+  expresión de VFP (`PADL(ALLTRIM(CI_GC),10,"0")`). Medido con
+  `validar-relaciones` en las copias de pruebas: casan 7154 guías; de las
+  que no, 11295 tienen la orden en blanco y el resto son órdenes que ya no
+  están en Sislab o que la copia aún no tiene.
+- **Aplicado:** `relaciones.rs` junta las relaciones del DBC (solo las
+  vivas), las cascadas del código RI que no estén ya en el DBC y las
+  `[[relacion]]` de la configuración, y navega con la semántica de `SEEK`.
+  `validar-relaciones` cuenta los hijos sin padre.
+
 ## Operación
 
 ### 21. Pruebas y producción, separadas por configuración
@@ -543,8 +573,10 @@ carpeta de origen forma parte de la identidad
 Los vínculos entre la clínica y el laboratorio no están declarados en ningún
 DBC.
 
-- **Pendiente (fase 3):** relaciones declaradas en un archivo por fuente, además
-  de las que vengan de un DBC.
+- **Aplicado (fase 9):** `[[relacion]]` en la configuración, con
+  `fuente.tabla.campo` en cada extremo, también entre fuentes distintas.
+  Desde una copia de pruebas se leen las copias de pruebas de los dos lados
+  (lección 27).
 
 ### 25. Un archivo abierto puede bloquear el mantenimiento de FoxPro
 

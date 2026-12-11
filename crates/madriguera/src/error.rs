@@ -91,6 +91,10 @@ pub enum Error {
     #[error("configuración inválida: {0}")]
     Configuracion(String),
 
+    /// Relación que no existe, está mal declarada o no se puede seguir.
+    #[error("relación: {0}")]
+    Relacion(String),
+
     /// La escritura pedida no se puede hacer sin romper algo que el motor no
     /// mantiene todavía (índice, trigger o regla del DBC, memo...). No se
     /// escribe nada.

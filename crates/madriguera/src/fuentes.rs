@@ -14,6 +14,11 @@
 //! modo = "escritura"
 //! prueba_de = "ventas"                 # se rechaza si resuelve a la misma carpeta
 //! codepage = "cp1252"                  # para tablas sin marca de codepage
+//!
+//! [[relacion]]                          # relaciones que no están en un DBC
+//! nombre = "cliente_pedidos"
+//! padre = "ventas.clientes.ID_CLI"      # fuente.tabla.campo
+//! hija = "ventas.pedidos.ID_CLI"
 //! ```
 
 use std::collections::BTreeMap;
@@ -48,9 +53,19 @@ pub struct DefinicionFuente {
     pub prueba_de: Option<String>,
     /// Codepage para tablas sin marca en la cabecera.
     pub codepage: Option<String>,
-    /// Archivo de relaciones declaradas para tablas libres (sin DBC).
-    /// Reservado: aún no se interpreta.
-    pub relaciones: Option<PathBuf>,
+}
+
+/// Relación declarada en la configuración (`[[relacion]]`): para las que no
+/// están en un DBC, como las que unen dos sistemas.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefinicionRelacion {
+    pub nombre: String,
+    /// `fuente.tabla.clave` del padre: la clave es un campo o una expresión
+    /// de VFP sobre los campos (`PADL(ALLTRIM(CODIGO),10,"0")`).
+    pub padre: String,
+    /// `fuente.tabla.clave` de la hija.
+    pub hija: String,
 }
 
 /// Archivo de configuración completo.
@@ -58,6 +73,26 @@ pub struct DefinicionFuente {
 pub struct Configuracion {
     #[serde(default)]
     pub fuentes: BTreeMap<String, DefinicionFuente>,
+    #[serde(default, rename = "relacion")]
+    pub relaciones: Vec<DefinicionRelacion>,
+}
+
+/// Separa `fuente.tabla.campo`.
+pub(crate) fn partir_extremo(texto: &str) -> Option<(&str, &str, &str)> {
+    let mut p = texto.splitn(3, '.');
+    let (f, t, c) = (p.next()?, p.next()?, p.next()?);
+    // La clave puede ser una expresión de VFP (`PADL(ALLTRIM(X),10,"0")`).
+    if f.trim().is_empty() || t.trim().is_empty() || c.trim().is_empty() {
+        return None;
+    }
+    Some((f.trim(), t.trim(), c.trim()))
+}
+
+fn identificador(nombre: &str) -> bool {
+    !nombre.is_empty()
+        && nombre
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 impl Configuracion {
@@ -69,11 +104,6 @@ impl Configuracion {
         for def in cfg.fuentes.values_mut() {
             if def.ruta.is_relative() {
                 def.ruta = base.join(&def.ruta);
-            }
-            if let Some(r) = &mut def.relaciones {
-                if r.is_relative() {
-                    *r = base.join(&*r);
-                }
             }
         }
         cfg.validar()?;
@@ -97,11 +127,7 @@ impl Configuracion {
     ///   fuente de producción.
     pub fn validar(&self) -> Resultado<()> {
         for (nombre, def) in &self.fuentes {
-            if nombre.is_empty()
-                || !nombre
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
+            if !identificador(nombre) {
                 return Err(Error::Configuracion(format!(
                     "nombre de fuente inválido {nombre:?}: usar letras, dígitos, '_' o '-'"
                 )));
@@ -130,6 +156,35 @@ impl Configuracion {
                     return Err(Error::Configuracion(format!(
                         "la fuente de pruebas {nombre} y la de producción {original} \
                          apuntan a la misma carpeta"
+                    )));
+                }
+            }
+        }
+        let mut nombres = std::collections::HashSet::new();
+        for r in &self.relaciones {
+            if !identificador(&r.nombre) {
+                return Err(Error::Configuracion(format!(
+                    "nombre de relación inválido {:?}: usar letras, dígitos, '_' o '-'",
+                    r.nombre
+                )));
+            }
+            if !nombres.insert(r.nombre.to_ascii_lowercase()) {
+                return Err(Error::Configuracion(format!(
+                    "la relación {} está declarada dos veces",
+                    r.nombre
+                )));
+            }
+            for extremo in [&r.padre, &r.hija] {
+                let Some((fuente, _, _)) = partir_extremo(extremo) else {
+                    return Err(Error::Configuracion(format!(
+                        "relación {}: {extremo:?} no es fuente.tabla.campo",
+                        r.nombre
+                    )));
+                };
+                if !self.fuentes.contains_key(fuente) {
+                    return Err(Error::Configuracion(format!(
+                        "relación {}: no existe la fuente {fuente:?}",
+                        r.nombre
                     )));
                 }
             }

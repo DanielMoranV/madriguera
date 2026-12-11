@@ -9,7 +9,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 
 ## Estado
 
-**Fase 7: la escritura (con los mismos bloqueos que VFP 9, probada con VFP escribiendo a la vez) también desde Python y desde el servidor HTTP, por cliente y con auditoría. En Linux, la carpeta de red tiene que estar montada con `cache=none`.**
+**Fase 9: relaciones del DBC, del código RI y declaradas (también entre sistemas), navegables desde la CLI, Python y el servidor. Fase 7: la escritura (con los mismos bloqueos que VFP 9, probada con VFP escribiendo a la vez) también desde Python y desde el servidor HTTP, por cliente y con auditoría. En Linux, la carpeta de red tiene que estar montada con `cache=none`.**
 
 | | |
 |---|---|
@@ -19,12 +19,13 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | Codepages | marca de cabecera o por omisión de la fuente (cp1252, cp850, cp437…) |
 | Fuentes múltiples | `fuente.tabla`, con separación pruebas/producción |
 | CDX | tags, búsqueda exacta, por prefijo y por rango, verificada contra los datos |
-| CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice` |
+| CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice`, `relaciones`, `hijos`, `padre`, `validar-relaciones` |
 | Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas; escritura con `abrir_escritura` |
 | Servidor | `madriguera-servidor`: API JSON con tokens, escritura por cliente en fuentes de pruebas, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
 | SQL | protocolo PostgreSQL (DataFusion) en el servidor: psql, DBeaver, Laravel `pgsql`, pandas; filtros por índice |
 | Escritura (fases 5a a 7) | solo en fuentes de pruebas, con los bloqueos de VFP: altas, cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; auditoría; desde la CLI (simula por omisión), Python y HTTP — ver [docs/DISENO.md](docs/DISENO.md) |
-| DBC | lectura de triggers y reglas para proteger la escritura; integridad referencial en cascada del asistente de VFP al borrar; relaciones y nombres largos pendientes |
+| DBC | lectura de triggers y reglas para proteger la escritura; integridad referencial en cascada del asistente de VFP al borrar; nombres largos pendientes |
+| Relaciones | del DBC, del código RI y declaradas en la configuración (también entre sistemas): `relaciones`, `hijos`, `padre`, `validar-relaciones`; en Python y en el servidor |
 
 Las decisiones de diseño salen de un sistema real en producción; están en
 [docs/LECCIONES.md](docs/LECCIONES.md).
@@ -88,6 +89,48 @@ hace las dos cosas y falla si no coinciden. Los textos se comparan como en el
 `validar-indice` compara cada entrada de cada tag con los datos. Es la forma de
 comprobar que Madriguera interpreta bien los índices de una instalación
 concreta antes de confiar en ellos.
+
+### Relaciones
+
+Madriguera junta las relaciones de tres sitios: los objetos `Relation` del
+DBC de la fuente, las cascadas del código de integridad referencial que dejó
+el asistente de VFP en los procedimientos almacenados, y las que se declaran
+en la configuración, que pueden unir dos fuentes:
+
+```toml
+[[relacion]]
+nombre = "cliente_pedidos"
+padre = "ventas.clientes.ID_CLI"      # fuente.tabla.campo
+hija = "ventas.pedidos.ID_CLI"
+```
+
+```bash
+./target/release/madriguera relaciones ventas
+```
+
+```bash
+./target/release/madriguera hijos ventas.clientes --recno 12
+```
+
+```bash
+./target/release/madriguera padre ventas.pedidos --recno 345 --relacion cliente_pedidos
+```
+
+```bash
+./target/release/madriguera validar-relaciones ventas
+```
+
+La clave puede ser también una expresión de VFP sobre los campos, para
+claves que un sistema guarda de otra forma:
+`hija = 'clin.guias.PADL(ALLTRIM(NUM_LAB),10,"0")'` (sin tag, esa tabla se
+recorre).
+
+`hijos` y `padre` buscan como `SEEK` en VFP, con el índice si lo hay, y solo
+devuelven registros vivos. En un tag compuesto de la hija (`NUM+COD`), la
+clave del padre se busca como prefijo. `validar-relaciones` cuenta los hijos
+cuya clave no tiene padre. Una relación declarada sobre la fuente de
+producción vale también desde su copia de pruebas, y entonces lee las copias
+de pruebas de los dos lados.
 
 ### Escritura en fuentes de pruebas
 

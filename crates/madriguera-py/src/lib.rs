@@ -7,6 +7,7 @@
 
 mod arrow;
 mod escritura;
+mod relaciones;
 mod valores;
 
 use std::path::Path;
@@ -107,6 +108,12 @@ create_exception!(
     "El registro no tiene los valores esperados (si_coincide): otro lo cambió. \
      No se escribió nada."
 );
+create_exception!(
+    madriguera,
+    RelacionInvalida,
+    MadrigueraError,
+    "La relación no existe, está mal declarada o no se puede seguir."
+);
 
 /// Convierte un error del motor en la excepción de Python que corresponde.
 pub(crate) fn error_py(e: Error) -> PyErr {
@@ -132,11 +139,12 @@ pub(crate) fn error_py(e: Error) -> PyErr {
         Error::EscrituraNoPermitida { .. } => EscrituraNoPermitida::new_err(m),
         Error::ValorNoValido { .. } => ValorNoValido::new_err(m),
         Error::RegistroCambio { .. } => RegistroCambio::new_err(m),
+        Error::Relacion(_) => RelacionInvalida::new_err(m),
         _ => MadrigueraError::new_err(m),
     }
 }
 
-trait AlPy<T> {
+pub(crate) trait AlPy<T> {
     fn py_err(self) -> PyResult<T>;
 }
 
@@ -344,6 +352,7 @@ fn _madriguera(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add("ValorNoValido", py.get_type::<ValorNoValido>())?;
     m.add("RegistroCambio", py.get_type::<RegistroCambio>())?;
+    m.add("RelacionInvalida", py.get_type::<RelacionInvalida>())?;
     Ok(())
 }
 
@@ -424,6 +433,67 @@ impl PyConfiguracion {
         auditoria: Option<std::path::PathBuf>,
     ) -> PyResult<escritura::PyEscritor> {
         escritura::abrir_en(py, &self.cfg, nombre, espera_bloqueo, auditoria)
+    }
+
+    /// Relaciones de `fuente` o de `fuente.tabla`: las del DBC, las del
+    /// código de integridad referencial y las declaradas con `[[relacion]]`.
+    /// Cada una: `nombre`, `padre` y `hija` (`fuente`, `tabla`, `clave`,
+    /// `tag`), `origen` (`"dbc"`, `"ri"` o `"declarada"`).
+    fn relaciones<'py>(&self, py: Python<'py>, objetivo: &str) -> PyResult<Bound<'py, PyList>> {
+        relaciones::relaciones(py, &self.cfg, objetivo)
+    }
+
+    /// Hijos vivos del registro `recno` de `tabla` (`fuente.tabla`), por la
+    /// relación `relacion` o por todas en las que es padre. Una entrada por
+    /// relación: `relacion`, `tabla`, `clave` y `busqueda` (`Busqueda`).
+    #[pyo3(signature = (tabla, recno, relacion=None))]
+    fn hijos<'py>(
+        &self,
+        py: Python<'py>,
+        tabla: &str,
+        recno: u32,
+        relacion: Option<&str>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        relaciones::relacionados(
+            py,
+            &self.cfg,
+            tabla,
+            recno,
+            madriguera::Direccion::Hijos,
+            relacion,
+        )
+    }
+
+    /// Padre vivo del registro `recno` de `tabla`; como `hijos`.
+    #[pyo3(signature = (tabla, recno, relacion=None))]
+    fn padre<'py>(
+        &self,
+        py: Python<'py>,
+        tabla: &str,
+        recno: u32,
+        relacion: Option<&str>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        relaciones::relacionados(
+            py,
+            &self.cfg,
+            tabla,
+            recno,
+            madriguera::Direccion::Padre,
+            relacion,
+        )
+    }
+
+    /// Comprueba las relaciones de `fuente` contra los datos: por cada una,
+    /// `correcta`, `hijos`, `sin_padre`, `sin_clave` y `ejemplos` de
+    /// huérfanos (`(recno, clave)`).
+    #[pyo3(signature = (fuente, relacion=None))]
+    fn validar_relaciones<'py>(
+        &self,
+        py: Python<'py>,
+        fuente: &str,
+        relacion: Option<&str>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        relaciones::validar(py, &self.cfg, fuente, relacion)
     }
 
     fn __repr__(&self) -> String {

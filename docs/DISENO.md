@@ -130,8 +130,9 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      Windows y Linux): tablas, búsquedas por índice, validación de índices y
      lectura en Arrow por la interfaz PyCapsule, que pyarrow, Polars y DuckDB
      leen sin copiar. Lee sin el GIL.
-   - *Pendiente:* relaciones del DBC y declaradas; proveedor de tablas para
-     DataFusion (SQL con filtros que usen los índices).
+   - *Hecho en la fase 9:* relaciones (ver abajo).
+   - *Pendiente:* proveedor de tablas para DataFusion (SQL con filtros que
+     usen los índices).
 4. **Servidor LAN.**
    - *Hecho:* HTTP/JSON de solo lectura (`madriguera-servidor`): tokens por
      cliente con permisos por fuente y campos ocultos por tabla, TLS,
@@ -228,6 +229,18 @@ permisos por fuente; TLS recomendado si viajan datos personales.
    `LECCIONES.md`, 26). El informe lleva `cascada: [{tabla, recno}]`.
    Pendiente: cambiar la clave del padre (cascada de update), cascadas
    anidadas y las variantes restrict.
+9. **Relaciones** — *hecha*. `relaciones.rs` junta tres orígenes: los
+   objetos `Relation` vivos del DBC, las cascadas del código RI que el DBC
+   no tenga y las `[[relacion]]` de la configuración (`fuente.tabla.campo`,
+   también entre sistemas). Navega de un registro a sus hijos o a su padre
+   con la semántica de `SEEK` de VFP (prefijo en tags compuestos), usando el
+   índice si lo hay, y comprueba relaciones contra los datos (hijos sin
+   padre). Una relación de producción vale desde su copia de pruebas, leyendo
+   las copias (`LECCIONES.md`, 27). En la CLI (`relaciones`, `hijos`,
+   `padre`, `validar-relaciones`), Python (`Configuracion.relaciones`,
+   `hijos`, `padre`, `validar_relaciones`) y el servidor (`…/relaciones`,
+   `…/registros/{n}/hijos` y `/padre`, solo con acceso a los dos extremos y
+   sin claves ocultas).
 
 ## Pruebas
 

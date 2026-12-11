@@ -343,6 +343,27 @@ impl Ri {
     pub fn actualizar(&self, tabla: &str) -> Option<&Trigger> {
         self.actualizar.get(&tabla.to_ascii_lowercase())
     }
+
+    /// Todas las cascadas reconocidas, de borrado y de actualización, como
+    /// `(tabla padre en minúsculas, cascada)`, sin repetir la misma hija por
+    /// la misma clave.
+    pub fn cascadas(&self) -> Vec<(&str, &Cascada)> {
+        let mut v: Vec<(&str, &Cascada)> = Vec::new();
+        for (padre, t) in self.borrar.iter().chain(&self.actualizar) {
+            for c in t.iter().flatten() {
+                let igual = |(p, x): &(&str, &Cascada)| {
+                    *p == padre.as_str()
+                        && x.hija.eq_ignore_ascii_case(&c.hija)
+                        && x.expr_padre.eq_ignore_ascii_case(&c.expr_padre)
+                        && x.expr_hija.eq_ignore_ascii_case(&c.expr_hija)
+                };
+                if !v.iter().any(igual) {
+                    v.push((padre, c));
+                }
+            }
+        }
+        v
+    }
 }
 
 /// Analiza el código de los procedimientos almacenados. Error si no hay

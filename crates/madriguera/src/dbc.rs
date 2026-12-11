@@ -35,6 +35,12 @@ pub mod propiedad {
     pub const TRIGGER_INSERT: u8 = 14;
     pub const TRIGGER_UPDATE: u8 = 15;
     pub const TRIGGER_DELETE: u8 = 16;
+    /// En una relación: tag de la tabla hija (la que contiene la relación).
+    pub const TAG_HIJA: u8 = 13;
+    /// En una relación: nombre de la tabla padre en el DBC.
+    pub const TABLA_PADRE: u8 = 18;
+    /// En una relación: tag de la tabla padre.
+    pub const TAG_PADRE: u8 = 19;
     pub const CLAVE_PRIMARIA: u8 = 20;
     pub const MASCARA: u8 = 54;
     pub const FORMATO: u8 = 55;
@@ -50,6 +56,22 @@ pub struct Objeto {
     pub tipo: String,
     pub nombre: String,
     pub propiedades: Vec<(u8, Vec<u8>)>,
+    /// Columna `RIINFO`: en una relación, la regla de integridad referencial
+    /// del asistente para update, delete e insert (`C`ascade, `R`estrict,
+    /// `I`gnore). Solo la usa el asistente para generar el código.
+    pub riinfo: String,
+}
+
+/// Relación persistente del DBC (objeto `Relation`). El objeto cuelga de la
+/// tabla hija.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelacionDbc {
+    /// Nombres de las tablas en el DBC.
+    pub hija: String,
+    pub tag_hija: String,
+    pub padre: String,
+    pub tag_padre: String,
+    pub riinfo: String,
 }
 
 impl Objeto {
@@ -131,6 +153,7 @@ impl Dbc {
                 tipo: texto("OBJECTTYPE"),
                 nombre: texto("OBJECTNAME"),
                 propiedades,
+                riinfo: texto("RIINFO"),
             });
             Ok(crate::Control::Seguir)
         })?;
@@ -183,6 +206,28 @@ impl Dbc {
             .unwrap_or_else(|| format!("{nombre}.dbf"));
         let carpeta = self.ruta.parent().unwrap_or_else(|| Path::new("."));
         resolver_enlace(carpeta, &ruta)
+    }
+
+    /// Relaciones persistentes (objetos `Relation`). Se omiten las que no
+    /// traen las tres propiedades o cuelgan de un objeto que no es tabla.
+    pub fn relaciones(&self) -> Vec<RelacionDbc> {
+        self.objetos
+            .iter()
+            .filter(|o| o.tipo.eq_ignore_ascii_case("Relation"))
+            .filter_map(|o| {
+                let hija = self
+                    .objetos
+                    .iter()
+                    .find(|t| t.id == o.padre && t.tipo.eq_ignore_ascii_case("Table"))?;
+                Some(RelacionDbc {
+                    hija: hija.nombre.clone(),
+                    tag_hija: o.texto(propiedad::TAG_HIJA)?,
+                    padre: o.texto(propiedad::TABLA_PADRE)?,
+                    tag_padre: o.texto(propiedad::TAG_PADRE)?,
+                    riinfo: o.riinfo.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Campos de una tabla del DBC.
@@ -276,6 +321,7 @@ mod pruebas {
             tipo: "Table".into(),
             nombre: "sc0011".into(),
             propiedades: p,
+            riinfo: String::new(),
         };
         assert_eq!(o.texto(propiedad::RUTA).as_deref(), Some("sc0011.dbf"));
         assert_eq!(

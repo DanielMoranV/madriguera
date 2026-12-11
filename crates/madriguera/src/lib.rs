@@ -34,6 +34,7 @@ pub mod expr;
 pub mod fuentes;
 pub mod indice;
 pub mod memo;
+pub mod relaciones;
 pub mod ri;
 
 pub use auditoria::Auditoria;
@@ -45,3 +46,4 @@ pub use error::{Error, Resultado};
 pub use escritura::{Alta, BajaEnCascada, Cambio, Ejecucion, Escritor, TratoNulo};
 pub use fuentes::Configuracion;
 pub use indice::{Busqueda, Criterio, Indice, ModoBusqueda, Sobre, Via};
+pub use relaciones::{Direccion, Relacion};
