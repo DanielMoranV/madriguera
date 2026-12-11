@@ -352,11 +352,130 @@ reales la mitad de los valores `T` terminan en 999. La fórmula
   guarda el double entero. Para repetir un experimento, el valor sale del DBF
   de VFP, no de su `STR()`.
 
+### 20j. Dónde bloquea VFP: bytes virtuales cerca de los 2 GB
+
+- **Qué se vio** (`docs/vfp/6_bloqueos.prg` en VFP 9, sondeado desde Linux con
+  `docs/vfp/6_bloqueos.py`): VFP nunca bloquea los bytes de los datos, sino un
+  byte "virtual" por objeto, todos exclusivos:
+
+  | qué | archivo | offset |
+  |---|---|---|
+  | registro `n` (`RLOCK`, y al escribirlo) | DBF | `0x7FFFFFFE - n` |
+  | cabecera (`RLOCK("0")`, y en un alta) | DBF | `0x7FFFFFFE` |
+  | `FLOCK()` | DBF | `0x799999AD..0x7FFFFFFE` en la tabla de prueba |
+  | índice, al actualizar claves (también en altas) | CDX | `0x7FFFFFFE` |
+  | memos, al escribir uno | FPT | `0x40000000` |
+
+  El offset del registro no depende de la longitud del registro (1, 2, 5, 6,
+  9 y 300 lo confirman). Un `REPLACE` sin transacción suelta el bloqueo
+  automático al terminar; dentro de una transacción se retienen hasta el
+  final. Un `DELETE` solo bloquea el registro. Una alta bloquea la cabecera,
+  el CDX y, con memo, el FPT. El DBC no se bloquea. Con `USE EXCLUSIVE` (y
+  `OPEN DATABASE EXCLUSIVE`) los archivos no se pueden ni abrir: `EBUSY` en
+  Linux (violación de compartición en Windows).
+- **Por eso** el `dbf_writer` anterior, que bloqueaba los bytes del registro,
+  no se excluía con VFP y además impedía leer (lección 14).
+- **En Linux,** los bloqueos POSIX clásicos (`fcntl F_SETLK`, `lockf`) se
+  sueltan todos al cerrar cualquier descriptor del archivo en el proceso. Los
+  OFD (`F_OFD_SETLK`) son de cada apertura: probado sobre CIFS, chocan entre
+  dos aperturas del mismo proceso y sobreviven al cierre de otra.
+- **Pendiente:** la fórmula del rango de `FLOCK()` (107.374.162 bytes en una
+  tabla con registros de 19 bytes); el motor no lo necesita para excluirse con
+  `RLOCK`, porque lo cubre.
+
+### 20k. Bloquear no basta: el contador de cambios del CDX
+
+- **Qué pasó:** la primera prueba de convivencia (`docs/vfp/6_convivencia.prg`,
+  60 s de VFP y Madriguera escribiendo a la vez en `dif6c`) dejó el CDX roto:
+  claves que faltan o sobran en los cuatro tags, y VFP sin encontrar 1480
+  registros por `SEEK`. Los bloqueos sí se respetaban.
+- **Por qué:** VFP guarda páginas del índice en memoria. Para saber si otro
+  las cambió usa un contador en los bytes 8 a 11 de la cabecera del CDX
+  (big-endian): lo incrementa en cada operación que cambia el índice de una
+  tabla abierta compartida (7576 tras la prueba, a uno por escritura), y lo
+  compara al bloquear el índice. Madriguera no lo tocaba, así que VFP seguía
+  usando sus páginas viejas y escribía encima de las de Madriguera. Con la
+  tabla en exclusiva no lo toca: por eso los experimentos de la fase 5c, todos
+  en exclusiva, no lo mostraron.
+- **Además:** sobre CIFS el tamaño de `stat` puede tener hasta `actimeo`
+  (1 s) de antigüedad. Un alta lo vio desfasado, y el editor del CDX podía
+  colocar una página nueva donde VFP acababa de poner otra.
+- **Aplicado:** cada escritura del CDX incrementa el contador; el tamaño del
+  DBF, el CDX y el FPT se mide leyendo desde el de `stat` hasta el final. Las
+  repeticiones de los experimentos en exclusiva comparan sin esos 4 bytes.
+
+### 20l. VFP ve los bloqueos de Linux, y espera el del índice sin límite
+
+- **Qué se vio** (`docs/vfp/6_respeto.prg` y `6_respeto.py`, en `dif6e2`):
+  con la tabla abierta compartida por VFP, Linux bloqueó sobre CIFS el
+  registro 5 (OFD), el 6 (POSIX), la cabecera (OFD) y el CDX (OFD). VFP no
+  consiguió `RLOCK` del 5 ni del 6, ni la cabecera, ni `FLOCK`, y falló cada
+  intento en unos 0,34 s. El registro 7, que nadie bloqueaba, sí lo consiguió.
+  El `REPLACE` de un campo indexado se quedó esperando el CDX 69,9 s, sin
+  error y con la ventana «no responde». Terminó un segundo después de que
+  Linux soltara los bloqueos.
+- **Por qué importa:** `SET REPROCESS` no limita la espera del índice.
+  Mientras Madriguera tenga el CDX, todo VFP que cambie una clave se congela.
+  Hay que soltarlo cuanto antes.
+- **Ojo:** una prueba solo desde Linux, sobre un archivo que acaba de crear,
+  parece decir que el bloqueo no llega al servidor: otro proceso escribe en
+  el rango bloqueado. Es porque el cliente CIFS se queda los bloqueos cuando
+  tiene el archivo en exclusiva (lease). Con VFP dentro, sí los envía.
+- **Además** (`docs/vfp/6_pasos.prg`): VFP y Madriguera escribieron por turnos
+  150 pasos sobre la tabla abierta por VFP. No hubo caídas, y el índice
+  terminó correcto, con 274 entradas por tag. Por tanto, la caída de
+  `dif6c2` viene de escribir a la vez, no del formato de lo que escribe
+  Madriguera.
+
+### 20m. Linux manda ceros encima de lo que otro equipo acaba de escribir
+
+- **Qué pasó:** en la prueba de convivencia instrumentada (`dif6g`, `dif6h`
+  y `dif6m`), VFP dio de alta uno o varios registros y, justo después,
+  Madriguera dio de alta el suyo. En el servidor, los de VFP quedaron a
+  ceros desde donde acababa el archivo antes hasta donde empezó a escribir
+  Madriguera, aunque el CDX de VFP los tenía bien. Se comprobó leyendo con
+  `O_DIRECT`, sin la caché de Linux. Es lo que rompió el CDX y tumbó a VFP
+  en `dif6c2`: lo mismo pisaba páginas que VFP acababa de añadir.
+- **Aislado con `docs/vfp/6_hueco.prg` y `6_hueco.py`:** VFP da de alta un
+  registro en una tabla compartida, y Linux escribe tras el final o cambia un
+  byte de la última página, sin alargar el archivo. El registro de VFP está
+  bien antes de que Linux escriba, y queda a ceros después.
+  - Con la carpeta montada `cache=strict` (lo normal) no lo evitan ni
+    `statx(AT_STATX_FORCE_SYNC)`, ni `posix_fadvise(DONTNEED)`, ni
+    `ftruncate` al tamaño real (`dif6j`, `dif6k`).
+  - Abrir de nuevo el archivo tras bloquear sí funcionó en el experimento
+    (`dif6l`), pero falló en la prueba larga (`dif6m`): la apertura nueva
+    llegaba milisegundos después y Linux seguía con lo que sabía.
+  - Montada con `cache=none`: 8 de 8 rondas intactas, escribiendo sin más
+    (`dif6n`).
+- **Por qué:** el cliente CIFS de Linux (netfs) guarda por archivo un
+  `zero_point`: da por hecho que más allá el servidor solo tiene ceros, y
+  al escribir manda la página con esos ceros. Un cambio de tamaño solo lo
+  baja, nunca lo sube (`include/linux/netfs.h`, `netfs_resize_file`). Con
+  `cache=none` no hay páginas: cada escritura va tal cual. Encaja con la
+  recomendación de siempre para FoxPro en red: que los clientes no guarden
+  copia.
+- **Aplicado:** en Linux, el escritor no escribe (con `--aplicar`) en una
+  carpeta montada por CIFS sin `cache=none`: lo dice y para. Simular sí se
+  puede. Además, con los bloqueos tomados comprueba con `statx`
+  (`AT_STATX_FORCE_SYNC`) que el sistema ve el tamaño real. El tamaño de un
+  archivo abierto también se pide así: con `cache=none`, el que guarda Linux
+  puede venir de un listado de la carpeta, que Windows actualiza tarde (se
+  vio 0 bytes en un archivo de 10 KB recién copiado).
+- **Montaje:** `cache=none` en las opciones de la carpeta en `/etc/fstab`.
+  Para probar sin tocar el montaje de siempre, un segundo montaje:
+  `sudo mount -t cifs //servidor/Sistemas /mnt/sistemas_nc -o
+  credentials=…,uid=…,gid=…,iocharset=utf8,cache=none`.
+- **Las copias de las pruebas** leen con `O_DIRECT`: con caché, una lectura
+  normal da ceros donde otro equipo acaba de escribir (por eso en `6_pasos`
+  aparecían altas de VFP «vacías»). Sobre CIFS, `O_DIRECT` solo funciona
+  alineado (offset, longitud y memoria).
+
 ### 20. Lo que falta comprobar
 
-- Que los rangos que bloquea el escritor sean **los mismos** que bloquea
-  FoxPro. Si no lo son, los bloqueos no se excluyen entre sí.
-- Escribir mientras FoxPro tiene la tabla abierta.
+- Por qué VFP se cayó en `dif6c2`, si los bloqueos se excluyen (20l) y por
+  turnos todo funciona. Puede que VFP lea páginas del CDX sin bloquearlo.
+- Escribir mientras FoxPro escribe a la vez.
 - El formato de `V`/`Q` (no hay campos de esos tipos en las tablas reales).
 - Tags `FOR`, `UNIQUE` y descendentes al escribir: siguen bloqueados (también
   las altas en sus tablas).

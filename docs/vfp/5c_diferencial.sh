@@ -73,6 +73,10 @@ if len(a) != len(b):
 malas, colas = [], 0
 for p in range(0, len(a), 512):
     x, y = a[p:p + 512], b[p:p + 512]
+    if p == 0:
+        # Contador de cambios (bytes 8-11): VFP no lo toca con la tabla
+        # abierta en exclusiva, Madriguera siempre (LECCIONES.md, 20k).
+        x, y = x[:8] + x[12:], y[:8] + y[12:]
     if x == y:
         continue
     if p in kl_de:

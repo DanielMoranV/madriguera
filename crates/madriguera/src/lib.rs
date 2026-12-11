@@ -21,6 +21,7 @@
 
 #[cfg(feature = "arrow")]
 pub mod arrow;
+pub mod bloqueo;
 pub mod cdx;
 pub mod codepage;
 pub mod dbc;

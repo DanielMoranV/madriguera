@@ -33,11 +33,11 @@ cdx        búsqueda exacta, por prefijo y por rango
 dbc        lectura mínima: objetos y propiedades (triggers, reglas)
 escritura  altas, cambios de campos y memos, baja y recuperación (fases 5a–5c)
 cdx        mantenimiento al cambiar claves y en altas (fase 5c)
+bloqueo    bytes de bloqueo de VFP 9: OFD en Linux, LockFileEx en Windows (fase 6)
 ---------- pendientes ----------
 colacion   GENERAL y otras
 cdx        tags FOR, UNIQUE y descendentes
 dbc        nombres largos y relaciones del contenedor
-bloqueo    protocolo de bloqueo compatible con VFP (LockFileEx / fcntl)
 ```
 
 ### E/S
@@ -50,7 +50,12 @@ cliente SMB integrado, que no dependería de cómo esté montada la carpeta.
 - Sin `mmap`: sobre la red, un archivo truncado por otro proceso puede tumbar
   el proceso.
 - Errores de bloqueo (`EACCES`/`EPERM` en lectura sobre CIFS; violación de
-  bloqueo en Windows) se informan como `Error::Ocupado`.
+  bloqueo en Windows) y la tabla abierta en exclusiva por otro (`EBUSY` sobre
+  CIFS, violación de compartición en Windows) se informan como
+  `Error::Ocupado`.
+- `ArchivoEscritura::intentar_bloquear` bloquea un rango sin esperar: OFD en
+  Linux (de cada apertura, no del proceso), `LockFileEx` en Windows. Es el
+  único `unsafe` del motor.
 
 ### Tablas
 
@@ -187,8 +192,20 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      tabla con todos los tipos, NULL, autoincremental, memos y cinco tags) y
      `docs/vfp/5c_altas.py`, que las repite: el DBF, el CDX y el FPT son
      idénticos a los de VFP en los 40 pasos.
-6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP,
-   comprobados contra VFP real.
+6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP
+   (`bloqueo.rs`), medidos con VFP real: `docs/vfp/6_bloqueos.prg` y
+   `LECCIONES.md`, 20j. Cada escritura toma todos sus bloqueos a la vez (el
+   registro, o la cabecera en un alta; el CDX si cambia una clave o es un
+   alta; el FPT si escribe un memo), reintentando hasta la espera
+   (`--espera-bloqueo`, 3 s por omisión) sin retener ninguno mientras espera.
+   Bajo los bloqueos relee el registro (o el contador y los autoincrementales)
+   y comprueba que las cabeceras de los tags siguen como al abrir (un
+   `REINDEX` las cambia). Cada cambio del CDX incrementa su contador de
+   cambios, que VFP mira para tirar sus páginas en caché (20k). En Linux, la
+   carpeta de red tiene que estar montada con `cache=none`; si no, el escritor
+   no aplica (20m). Probado con VFP escribiendo a la vez durante un minuto
+   (`docs/vfp/6_convivencia.prg` y `.py`): ninguna escritura perdida y el
+   índice correcto tras cada paso.
 
 ## Pruebas
 

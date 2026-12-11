@@ -9,7 +9,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 
 ## Estado
 
-**Fase 5c terminada: cambios de campos indexados y altas, con el CDX mantenido como VFP 9 (validado byte a byte). Siguiente: fase 6, escritura con FoxPro en vivo.**
+**Fase 6: escritura con FoxPro en vivo, con los mismos bloqueos que VFP 9 (medidos contra VFP real) y probada con VFP escribiendo a la vez. En Linux, la carpeta de red tiene que estar montada con `cache=none`.**
 
 | | |
 |---|---|
@@ -23,7 +23,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas |
 | Servidor | `madriguera-servidor`: API JSON de solo lectura con tokens, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
 | SQL | protocolo PostgreSQL (DataFusion) en el servidor: psql, DBeaver, Laravel `pgsql`, pandas; filtros por índice |
-| Escritura (fases 5a a 5c) | solo en fuentes de pruebas, sin FoxPro abierto: altas, cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; simulación por omisión y auditoría — ver [docs/DISENO.md](docs/DISENO.md) |
+| Escritura (fases 5a a 6) | solo en fuentes de pruebas, con los bloqueos de VFP: altas, cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; simulación por omisión y auditoría — ver [docs/DISENO.md](docs/DISENO.md) |
 | DBC | lectura de triggers y reglas para proteger la escritura; relaciones y nombres largos pendientes |
 
 Las decisiones de diseño salen de un sistema real en producción; están en
@@ -136,7 +136,10 @@ o reglas que VFP ejecutaría. Los memos se escriben como VFP: en el sitio si
 caben en sus bloques, al final del FPT si no. Al cambiar un campo indexado se
 actualiza el CDX como lo haría VFP; si la clave actual del registro no está en
 el índice (índice desactualizado), o un tag candidato quedaría con claves
-repetidas, no se escribe nada. Un alta entra en todos los tags, así que la
+repetidas, no se escribe nada. Antes de escribir se toman los mismos bloqueos
+que tomaría VFP (registro, cabecera, índice, memo); si FoxPro los tiene más de
+`--espera-bloqueo` segundos (3 por omisión), no se escribe nada. Un alta entra
+en todos los tags, así que la
 bloquea cualquier tag `FOR`, `UNIQUE` o descendente, igual que un trigger de
 insert o una regla del DBC; un campo con valor por omisión en el DBC hay que
 darlo.

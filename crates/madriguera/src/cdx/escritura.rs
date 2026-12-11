@@ -110,11 +110,20 @@ pub(crate) struct EditorCdx<'a> {
     /// Bits de registro que necesitaba una hoja en memoria antes de partirse
     /// (sus claves más la nueva). Decide el bit 0x04, ver [`codificar`].
     bits_en_memoria: HashMap<u64, u32>,
+    /// Incrementar el contador de cambios de la cabecera al escribir.
+    contar_cambio: bool,
 }
+
+/// Contador de cambios del CDX: bytes 8 a 11 de la cabecera del archivo,
+/// big-endian. VFP lo incrementa en cada operación que cambia el índice de una
+/// tabla abierta compartida, y los demás VFP lo comparan al bloquear el índice
+/// para saber si deben tirar sus páginas en caché (`docs/LECCIONES.md`, 20k).
+/// Abierta en exclusiva no lo toca.
+const CONTADOR_DE_CAMBIOS: u64 = 8;
 
 impl<'a> EditorCdx<'a> {
     pub fn nuevo(archivo: &'a ArchivoEscritura) -> Resultado<Self> {
-        let tamano = archivo.firma()?.tamano;
+        let tamano = archivo.tamano_actual()?;
         if tamano % PAGINA as u64 != 0 {
             return Err(Error::IndiceInvalido {
                 ruta: archivo.ruta().to_path_buf(),
@@ -131,7 +140,16 @@ impl<'a> EditorCdx<'a> {
             liberadas: Vec::new(),
             formato: HashMap::new(),
             bits_en_memoria: HashMap::new(),
+            contar_cambio: true,
         })
+    }
+
+    /// No incrementa el contador de cambios, como VFP con la tabla abierta
+    /// en exclusiva. Para repetir los experimentos hechos así.
+    #[cfg(test)]
+    pub fn sin_contador(mut self) -> Self {
+        self.contar_cambio = false;
+        self
     }
 
     fn invalido(&self, motivo: String) -> Error {
@@ -578,15 +596,25 @@ impl<'a> EditorCdx<'a> {
     }
 
     /// Escribe los cambios: primero las páginas nuevas (al final), `fsync`,
-    /// luego las que ya existían, `fsync`.
+    /// luego las que ya existían y el contador de cambios, `fsync`.
     pub fn escribir(self) -> Resultado<()> {
         let paginas = self.paginas_nuevas();
+        if paginas.is_empty() {
+            return Ok(());
+        }
         for (p, b) in paginas.iter().filter(|(p, _)| *p >= self.tamano_inicial) {
             self.archivo.escribir_en(*p, b)?;
         }
         self.archivo.sincronizar()?;
         for (p, b) in paginas.iter().filter(|(p, _)| *p < self.tamano_inicial) {
             self.archivo.escribir_en(*p, b)?;
+        }
+        if self.contar_cambio {
+            let mut c = [0u8; 4];
+            self.archivo.leer_exacto(CONTADOR_DE_CAMBIOS, &mut c)?;
+            let siguiente = u32::from_be_bytes(c).wrapping_add(1);
+            self.archivo
+                .escribir_en(CONTADOR_DE_CAMBIOS, &siguiente.to_be_bytes())?;
         }
         self.archivo.sincronizar()
     }
@@ -871,7 +899,7 @@ mod pruebas {
             let viejo = valores.insert((rec, campo == "K"), nuevo.clone()).unwrap();
             if viejo != nuevo {
                 let a = ArchivoEscritura::abrir(&cdx).unwrap();
-                let mut ed = EditorCdx::nuevo(&a).unwrap();
+                let mut ed = EditorCdx::nuevo(&a).unwrap().sin_contador();
                 ed.borrar(tag, &viejo, rec).unwrap();
                 ed.insertar(tag, &nuevo, rec).unwrap();
                 ed.escribir().unwrap();
@@ -973,7 +1001,7 @@ mod pruebas {
             let paso = format!("{:03}", c[0].parse::<u32>().unwrap());
             let rec: u32 = c[0].parse().unwrap();
             let a = ArchivoEscritura::abrir(&cdx).unwrap();
-            let mut ed = EditorCdx::nuevo(&a).unwrap();
+            let mut ed = EditorCdx::nuevo(&a).unwrap().sin_contador();
             for nombre in &orden {
                 let tag = &tags[nombre];
                 let i = (nombre.as_bytes()[0] - b'A') as usize;

@@ -26,6 +26,11 @@ pub enum Error {
     #[error("{ruta} está ocupado por otro proceso (bloqueo SMB); reintentar")]
     Ocupado { ruta: PathBuf },
 
+    /// Otro usuario (FoxPro u otro proceso) tiene bloqueado lo que hay que
+    /// escribir, y no lo soltó a tiempo. No se escribió nada.
+    #[error("{ruta}: {que} está bloqueado por otro usuario; reintentar")]
+    Bloqueado { ruta: PathBuf, que: String },
+
     #[error("{ruta}: lectura incompleta en offset {offset} (esperados {esperados} bytes, leídos {leidos})")]
     LecturaIncompleta {
         ruta: PathBuf,
@@ -131,6 +136,12 @@ impl Error {
 }
 
 /// Windows: `ERROR_SHARING_VIOLATION` (32) y `ERROR_LOCK_VIOLATION` (33).
+/// El archivo lo tiene otro en uso exclusivo (`USE EXCLUSIVE` de VFP):
+/// violación de compartición en Windows, `EBUSY` sobre CIFS en Linux.
 fn es_violacion_compartida(e: &std::io::Error) -> bool {
-    cfg!(windows) && matches!(e.raw_os_error(), Some(32) | Some(33))
+    if cfg!(windows) {
+        matches!(e.raw_os_error(), Some(32) | Some(33))
+    } else {
+        e.raw_os_error() == Some(16)
+    }
 }

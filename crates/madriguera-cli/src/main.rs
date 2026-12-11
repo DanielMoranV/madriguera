@@ -202,6 +202,11 @@ struct Aplicar {
     /// omisión, madriguera-auditoria.jsonl junto al archivo de configuración.
     #[arg(long)]
     auditoria: Option<PathBuf>,
+    /// Segundos que se espera a que FoxPro suelte un registro, la cabecera,
+    /// el índice o el memo que hay que escribir. Pasado ese tiempo no se
+    /// escribe nada.
+    #[arg(long, value_name = "SEGUNDOS", default_value_t = 3.0)]
+    espera_bloqueo: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -621,6 +626,7 @@ fn escribir(
     aplicar: &Aplicar,
 ) -> Res<()> {
     let mut e = abrir_escritura(tabla, config)?;
+    e.esperar_bloqueos(espera(aplicar)?);
     // Rechazar antes de buscar nada.
     match op {
         Operacion::Cambiar => {
@@ -761,6 +767,11 @@ fn auditar(
     Ok(())
 }
 
+fn espera(aplicar: &Aplicar) -> Res<std::time::Duration> {
+    std::time::Duration::try_from_secs_f64(aplicar.espera_bloqueo)
+        .map_err(|_| "--espera-bloqueo debe ser un número de segundos >= 0".into())
+}
+
 fn agregar(
     tabla: &str,
     config: Option<&Configuracion>,
@@ -769,6 +780,7 @@ fn agregar(
     aplicar: &Aplicar,
 ) -> Res<()> {
     let mut e = abrir_escritura(tabla, config)?;
+    e.esperar_bloqueos(espera(aplicar)?);
     if let Some(m) = e.bloqueo_altas() {
         return Err(format!("{tabla}: no se pueden añadir registros: {m}").into());
     }

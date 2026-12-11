@@ -263,6 +263,9 @@ fn campo_indexado_actualiza_el_cdx() {
     let nom: Vec<u32> = claves(&t, "NOMBRE").iter().map(|e| e.1).collect();
     assert_eq!(nom, [4, 2, 5, 3, 1]);
     assert_eq!(std::fs::metadata(&cdx).unwrap().len(), antes.len() as u64);
+    // Contador de cambios de la cabecera: uno por escritura, big-endian.
+    assert_eq!(&antes[8..12], &[0, 0, 0, 0]);
+    assert_eq!(&std::fs::read(&cdx).unwrap()[8..12], &[0, 0, 0, 3]);
 }
 
 #[test]
@@ -1213,4 +1216,189 @@ fn altas_bloqueadas() {
     let m = sin_permiso_alta(e.abrir("cola").agregar(&[], Ejecucion::Aplicar));
     assert!(m.contains("bytes"), "{m}");
     assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+}
+
+// ------------------------------------------------------------- bloqueos
+
+/// Otra apertura que toma los bytes de VFP, como haría FoxPro.
+struct OtroUsuario(madriguera::es::ArchivoEscritura);
+
+impl OtroUsuario {
+    fn de(ruta: &Path) -> Self {
+        Self(madriguera::es::ArchivoEscritura::abrir(ruta).unwrap())
+    }
+    fn bloquear(&self, byte: u64) {
+        assert!(
+            self.0.intentar_bloquear(byte, 1).unwrap(),
+            "byte {byte:#x} libre"
+        );
+    }
+    fn soltar(&self, byte: u64) {
+        self.0.desbloquear(byte, 1).unwrap();
+    }
+    /// El motor no dejó nada bloqueado: se puede tomar todo el rango de VFP.
+    fn todo_libre(&self) -> bool {
+        let libre = self.0.intentar_bloquear(0x4000_0000, 0x4000_0000).unwrap();
+        if libre {
+            self.0.desbloquear(0x4000_0000, 0x4000_0000).unwrap();
+        }
+        libre
+    }
+}
+
+fn bloqueado(r: Result<impl std::fmt::Debug, Error>, que: &str) {
+    match r {
+        Err(Error::Bloqueado { que: q, .. }) => assert!(q.contains(que), "{q}"),
+        otro => panic!("se esperaba Bloqueado ({que}): {otro:?}"),
+    }
+}
+
+#[test]
+fn bytes_de_bloqueo_de_vfp() {
+    use madriguera::bloqueo::*;
+    assert_eq!(byte_registro(1), 0x7FFF_FFFD);
+    assert_eq!(byte_registro(300), 0x7FFF_FED2);
+    assert_eq!(BYTE_CABECERA, 0x7FFF_FFFE);
+    assert_eq!(BYTE_INDICE, 0x7FFF_FFFE);
+    assert_eq!(BYTE_MEMO, 0x4000_0000);
+}
+
+#[test]
+fn respeta_los_bloqueos_de_registro_de_vfp() {
+    use madriguera::bloqueo::byte_registro;
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let mut w = e.abrir("docs");
+    w.esperar_bloqueos(std::time::Duration::from_millis(50));
+    let otro = OtroUsuario::de(&ruta);
+    let antes = std::fs::read(&ruta).unwrap();
+
+    otro.bloquear(byte_registro(2));
+    bloqueado(
+        w.cambiar(2, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar),
+        "registro 2",
+    );
+    bloqueado(w.borrar(2, None, Ejecucion::Aplicar), "registro 2");
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes, "nada escrito");
+    // Simular no bloquea, y otro registro sí se puede escribir.
+    assert!(
+        !w.cambiar(2, &[("NOMBRE", texto("X"))], None, Ejecucion::Simular)
+            .unwrap()
+            .escrito
+    );
+    assert!(
+        w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+    otro.soltar(byte_registro(2));
+    assert!(w.borrar(2, None, Ejecucion::Aplicar).unwrap().escrito);
+    assert!(otro.todo_libre(), "el motor soltó sus bloqueos");
+
+    // FLOCK() de VFP cubre todos los registros y la cabecera.
+    assert!(otro.0.intentar_bloquear(0x7999_99AD, 0x0666_6652).unwrap());
+    bloqueado(w.recuperar(2, None, Ejecucion::Aplicar), "registro 2");
+    bloqueado(w.agregar(&[], Ejecucion::Aplicar), "cabecera");
+}
+
+#[test]
+fn respeta_los_bloqueos_de_indice_cabecera_y_memo() {
+    use madriguera::bloqueo::*;
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let cdx = e.carpeta().join("docs.cdx");
+    let mut w = e.abrir("docs");
+    w.esperar_bloqueos(std::time::Duration::from_millis(50));
+    let otro_cdx = OtroUsuario::de(&cdx);
+    let otro_dbf = OtroUsuario::de(&ruta);
+
+    // El índice bloqueado impide cambiar una clave, no un campo sin índice.
+    otro_cdx.bloquear(BYTE_INDICE);
+    bloqueado(
+        w.cambiar(1, &[("NUM_DOC", texto("Z00001"))], None, Ejecucion::Aplicar),
+        "índice",
+    );
+    assert!(
+        w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+    bloqueado(w.agregar(&[], Ejecucion::Aplicar), "índice");
+    otro_cdx.soltar(BYTE_INDICE);
+
+    // La cabecera bloqueada impide las altas.
+    otro_dbf.bloquear(BYTE_CABECERA);
+    bloqueado(w.agregar(&[], Ejecucion::Aplicar), "cabecera");
+    otro_dbf.soltar(BYTE_CABECERA);
+    assert_eq!(w.agregar(&[], Ejecucion::Aplicar).unwrap().numero, 6);
+    assert!(otro_dbf.todo_libre() && otro_cdx.todo_libre());
+
+    // El memo bloqueado impide escribir memos.
+    let (ruta_m, fpt) = tabla_con_memos(&e.carpeta());
+    let mut w = e.abrir("notas");
+    w.esperar_bloqueos(std::time::Duration::from_millis(50));
+    let otro_fpt = OtroUsuario::de(&fpt);
+    otro_fpt.bloquear(BYTE_MEMO);
+    let antes = std::fs::read(&ruta_m).unwrap();
+    bloqueado(
+        w.cambiar(3, &[("NOTA", texto("nuevo"))], None, Ejecucion::Aplicar),
+        "memo",
+    );
+    assert_eq!(std::fs::read(&ruta_m).unwrap(), antes);
+    otro_fpt.soltar(BYTE_MEMO);
+    assert!(
+        w.cambiar(3, &[("NOTA", texto("nuevo"))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+    assert!(otro_fpt.todo_libre());
+}
+
+#[test]
+fn espera_a_que_suelten_el_bloqueo() {
+    use madriguera::bloqueo::byte_registro;
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let mut w = e.abrir("docs");
+    w.esperar_bloqueos(std::time::Duration::from_secs(5));
+    let otro = OtroUsuario::de(&ruta);
+    otro.bloquear(byte_registro(4));
+    let hilo = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        otro.soltar(byte_registro(4));
+    });
+    let inicio = std::time::Instant::now();
+    assert!(
+        w.cambiar(4, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+    assert!(inicio.elapsed() >= std::time::Duration::from_millis(250));
+    hilo.join().unwrap();
+}
+
+#[test]
+fn indice_reconstruido_por_otro_no_se_toca() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let cdx = e.carpeta().join("docs.cdx");
+    let mut w = e.abrir("docs");
+    // Otro reconstruye el índice: la raíz del tag ya no está donde estaba.
+    let mut b = std::fs::read(&cdx).unwrap();
+    let t = Tabla::abrir(&ruta).unwrap();
+    let cab = t
+        .indice()
+        .unwrap()
+        .unwrap()
+        .tag("NUM_DOC")
+        .unwrap()
+        .tag
+        .offset_cabecera as usize;
+    b[cab..cab + 4].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+    std::fs::write(&cdx, &b).unwrap();
+    let antes = std::fs::read(&ruta).unwrap();
+    let r = w.cambiar(1, &[("NUM_DOC", texto("A00001"))], None, Ejecucion::Aplicar);
+    assert!(matches!(r, Err(Error::IndiceInvalido { .. })), "{r:?}");
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+    assert_eq!(std::fs::read(&cdx).unwrap(), b);
 }

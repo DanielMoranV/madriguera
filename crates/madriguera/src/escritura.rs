@@ -1,4 +1,4 @@
-//! Escritura en tablas de pruebas, sin concurrencia (fases 5a a 5c).
+//! Escritura en tablas de pruebas (fases 5a a 6).
 //!
 //! - **cambios** de campos sin regla en el DBC, incluidos los memos `M` (fase
 //!   5b) y los campos indexados (fase 5c): el CDX se actualiza como VFP, ver
@@ -25,15 +25,20 @@
 //! añade al final del FPT (datos, `fsync`, siguiente bloque libre de la
 //! cabecera, `fsync`) y el registro apunta al bloque nuevo.
 //!
+//! Concurrencia (fase 6): cada escritura toma los bloqueos que tomaría VFP 9
+//! ([`crate::bloqueo`]) y relee bajo ellos lo que va a cambiar.
+//!
 //! Solo se abre desde una fuente en modo escritura
 //! ([`crate::fuentes::Fuente::abrir_escritura`]), que a su vez exige ser copia
 //! de pruebas de otra.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDate};
 
+use crate::bloqueo::{self, Bloqueos, Pedido};
 use crate::cdx::escritura::{EditorCdx, TagEditable};
 use crate::codepage::Codepage;
 use crate::dbc::{propiedad, Dbc};
@@ -127,13 +132,15 @@ pub struct Escritor {
     motivo_memo: Option<String>,
     /// CDX abierto para escribir y tags que el motor mantiene.
     cdx: Option<CdxEscribible>,
+    /// Cuánto esperar a que otro suelte un bloqueo antes de rendirse.
+    espera_bloqueo: Duration,
 }
 
 /// Opción de tag candidato (`INDEX ON … CANDIDATE`): claves sin repetir.
 const OPCION_CANDIDATO: u8 = 0x04;
 
 struct CdxEscribible {
-    archivo: ArchivoEscritura,
+    archivo: Arc<ArchivoEscritura>,
     /// En orden de creación (posición de su cabecera en el CDX), que es en el
     /// que VFP los actualiza: de él depende qué páginas nuevas recibe cada uno.
     tags: Vec<TagMantenido>,
@@ -142,6 +149,7 @@ struct CdxEscribible {
 struct TagMantenido {
     tag: TagEditable,
     cabecera: u64,
+    opciones: u8,
     nulos: bool,
     expresion: Expresion,
     candidato: bool,
@@ -194,6 +202,7 @@ impl Escritor {
             memo,
             motivo_memo,
             cdx: None,
+            espera_bloqueo: bloqueo::ESPERA_POR_OMISION,
         };
         e.calcular_bloqueos();
         Ok(e)
@@ -201,6 +210,75 @@ impl Escritor {
 
     pub fn tabla(&self) -> &Tabla {
         &self.tabla
+    }
+
+    /// Cuánto esperar a que FoxPro (u otro proceso) suelte un bloqueo antes
+    /// de devolver [`Error::Bloqueado`]. Por omisión,
+    /// [`bloqueo::ESPERA_POR_OMISION`].
+    pub fn esperar_bloqueos(&mut self, espera: Duration) {
+        self.espera_bloqueo = espera;
+    }
+
+    /// Bloqueos de VFP para escribir el registro `numero` (o la cabecera, con
+    /// `None`), más el índice y los memos si hacen falta. Ver
+    /// [`crate::bloqueo`].
+    fn bloquear(&self, numero: Option<u32>, indice: bool, memos: bool) -> Resultado<Bloqueos> {
+        let mut pedidos = vec![match numero {
+            Some(n) => Pedido {
+                archivo: Arc::clone(&self.archivo),
+                byte: bloqueo::byte_registro(n),
+                que: format!("el registro {n}"),
+            },
+            None => Pedido {
+                archivo: Arc::clone(&self.archivo),
+                byte: bloqueo::BYTE_CABECERA,
+                que: "la cabecera de la tabla".into(),
+            },
+        }];
+        if let (true, Some(cdx)) = (indice, &self.cdx) {
+            pedidos.push(Pedido {
+                archivo: Arc::clone(&cdx.archivo),
+                byte: bloqueo::BYTE_INDICE,
+                que: "el índice".into(),
+            });
+        }
+        if let (true, Some(fpt)) = (memos, &self.memo) {
+            pedidos.push(Pedido {
+                archivo: Arc::clone(fpt),
+                byte: bloqueo::BYTE_MEMO,
+                que: "el archivo memo".into(),
+            });
+        }
+        let b = bloqueo::tomar(&pedidos, self.espera_bloqueo)?;
+        for p in &pedidos {
+            p.archivo.asegurar_tamano()?;
+        }
+        Ok(b)
+    }
+
+    /// Con el índice bloqueado: comprueba que las cabeceras de los tags siguen
+    /// como al abrir. Si otro reconstruyó el índice (`REINDEX`), las páginas
+    /// ya no son las que el motor conoce.
+    fn comprobar_tags(&self) -> Resultado<()> {
+        let Some(cdx) = &self.cdx else {
+            return Ok(());
+        };
+        for t in &cdx.tags {
+            let mut c = [0u8; 16];
+            cdx.archivo.leer_exacto(t.cabecera, &mut c)?;
+            let raiz = u64::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            let kl = usize::from(u16::from_le_bytes([c[12], c[13]]));
+            if raiz != t.tag.raiz || kl != t.tag.longitud_clave || c[14] != t.opciones {
+                return Err(Error::IndiceInvalido {
+                    ruta: cdx.archivo.ruta().to_path_buf(),
+                    motivo: format!(
+                        "el tag {} cambió desde que se abrió la tabla (¿REINDEX?); volver a abrirla",
+                        t.tag.nombre
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Por qué no se puede cambiar ningún campo, si es el caso.
@@ -342,6 +420,7 @@ impl Escritor {
                             (None, Ok(_)) => mantenidos.push(TagMantenido {
                                 tag: TagEditable::from(&t.tag),
                                 cabecera: t.tag.offset_cabecera,
+                                opciones: t.tag.opciones,
                                 nulos: t.tag.admite_nulos(),
                                 expresion: x.clone(),
                                 candidato: t.tag.opciones & OPCION_CANDIDATO != 0,
@@ -369,7 +448,7 @@ impl Escritor {
                     mantenidos.sort_by_key(|t| t.cabecera);
                     if let (Ok(archivo), false) = (archivo, mantenidos.is_empty()) {
                         self.cdx = Some(CdxEscribible {
-                            archivo,
+                            archivo: Arc::new(archivo),
                             tags: mantenidos,
                         });
                     }
@@ -755,6 +834,23 @@ impl Escritor {
         {
             return Err(self.no_permitida(format!("falta el campo {c}: {m}")));
         }
+        // Al aplicar, todo se lee ya bajo los bloqueos de VFP para un alta:
+        // la cabecera, el índice y, si se da algún memo, el FPT.
+        let _bloqueos = if ejecucion == Ejecucion::Aplicar {
+            let cab = self.tabla.cabecera();
+            let con_memo = campos.iter().any(|(nombre, v)| {
+                !matches!(v, Valor::Vacio | Valor::Nulo)
+                    && cab
+                        .campos
+                        .iter()
+                        .any(|c| c.nombre.eq_ignore_ascii_case(nombre) && c.tipo.usa_memo())
+            });
+            let b = self.bloquear(None, true, con_memo)?;
+            self.comprobar_tags()?;
+            Some(b)
+        } else {
+            None
+        };
         self.tabla.refrescar()?;
         let cab = self.tabla.cabecera().clone();
         // El contador y los autoincrementales, del archivo: la cabecera en
@@ -766,7 +862,7 @@ impl Escritor {
             .checked_add(1)
             .ok_or_else(|| self.no_permitida("la tabla llegó al máximo de registros".into()))?;
         let offset = self.tabla.offset(numero);
-        let tamano = self.archivo.firma()?.tamano;
+        let tamano = self.archivo.tamano_actual()?;
         if tamano != offset && tamano != offset + 1 {
             return Err(self.no_permitida(format!(
                 "la tabla tiene {tamano} bytes y la cabecera dice {registros} registros: tras el \
@@ -836,7 +932,7 @@ impl Escritor {
         // Última comprobación: nadie añadió registros mientras tanto.
         let mut ahora = [0u8; 4];
         self.archivo.leer_exacto(4, &mut ahora)?;
-        let mut cambiado = ahora != contador || self.archivo.firma()?.tamano != tamano;
+        let mut cambiado = ahora != contador || self.archivo.tamano_actual()? != tamano;
         for (desc, valor, _) in &autoinc {
             let mut v = [0u8; 4];
             self.archivo.leer_exacto(desc + 19, &mut v)?;
@@ -994,6 +1090,16 @@ impl Escritor {
         Ok(v.pop().map(|(_, b)| b).unwrap_or_default())
     }
 
+    /// El registro leído por la apertura de escritura, la que se renueva con
+    /// los bloqueos tomados: la de la tabla puede tener una idea vieja del
+    /// archivo (`docs/LECCIONES.md`, 20m).
+    fn releer_crudo(&self, numero: u32) -> Resultado<Vec<u8>> {
+        let mut b = vec![0u8; self.tabla.cabecera().longitud_registro];
+        self.archivo
+            .leer_exacto(self.tabla.offset(numero), &mut b)?;
+        Ok(b)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn terminar(
         &mut self,
@@ -1006,26 +1112,38 @@ impl Escritor {
         ejecucion: Ejecucion,
     ) -> Resultado<Cambio> {
         let despues = self.decodificar_con_memos(numero, &nuevo, &memos)?;
+        let hay_cambio = nuevo != antes_crudo || !memos.is_empty();
+        let aplicar = ejecucion == Ejecucion::Aplicar && hay_cambio;
+        // Los bloqueos de VFP para escribir el registro; desde aquí se relee
+        // todo bajo ellos.
+        let _bloqueos = if aplicar {
+            let b = self.bloquear(Some(numero), !claves.is_empty(), !memos.is_empty())?;
+            if !claves.is_empty() {
+                self.comprobar_tags()?;
+            }
+            Some(b)
+        } else {
+            None
+        };
+        // Última comprobación antes de preparar el índice: los bytes no
+        // cambiaron desde que se leyeron (lección 19).
+        if aplicar && self.releer_crudo(numero)? != antes_crudo {
+            return Err(Error::RegistroCambio {
+                tabla: self.tabla.ruta().to_path_buf(),
+                numero,
+                motivo: "otro proceso escribió el registro mientras se preparaba el cambio".into(),
+            });
+        }
         let editor = match &self.cdx {
             Some(cdx) => Self::preparar_cdx(cdx, numero, &claves)?,
             None => None,
         };
-        let hay_cambio = nuevo != antes_crudo || !memos.is_empty();
-        if ejecucion == Ejecucion::Simular || !hay_cambio {
+        if !aplicar {
             return Ok(Cambio {
                 numero,
                 antes,
                 despues,
                 escrito: false,
-            });
-        }
-        // Última comprobación justo antes de escribir: los bytes no cambiaron
-        // desde que se leyeron.
-        if self.leer_crudo(numero)? != antes_crudo {
-            return Err(Error::RegistroCambio {
-                tabla: self.tabla.ruta().to_path_buf(),
-                numero,
-                motivo: "otro proceso escribió el registro mientras se preparaba el cambio".into(),
             });
         }
         for m in &memos {
@@ -1093,7 +1211,9 @@ impl Escritor {
 
         // Al final: datos, fsync, cabecera, fsync.
         let inicio = u64::from(siguiente) * u64::from(bs);
-        let tamano = fpt.firma()?.tamano;
+        // VFP escribe el texto de su memo después de soltar el FPT: lo que
+        // haya añadido desde que se bloqueó tiene que verse antes de escribir.
+        let tamano = fpt.asegurar_tamano()?;
         if inicio < CABECERA_FPT || tamano > inicio {
             return Err(self.no_permitida(format!(
                 "el FPT no es coherente: siguiente bloque libre {siguiente} (offset {inicio}) y {tamano} bytes"
