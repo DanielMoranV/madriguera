@@ -21,6 +21,7 @@
 
 #[cfg(feature = "arrow")]
 pub mod arrow;
+pub mod auditoria;
 pub mod bloqueo;
 pub mod cdx;
 pub mod codepage;
@@ -34,11 +35,12 @@ pub mod fuentes;
 pub mod indice;
 pub mod memo;
 
+pub use auditoria::Auditoria;
 pub use cdx::Control;
 pub use codepage::Codepage;
 pub use dbc::Dbc;
 pub use dbf::{OpcionesApertura, Registro, Tabla, Valor};
 pub use error::{Error, Resultado};
-pub use escritura::{Alta, Cambio, Ejecucion, Escritor};
+pub use escritura::{Alta, Cambio, Ejecucion, Escritor, TratoNulo};
 pub use fuentes::Configuracion;
 pub use indice::{Busqueda, Criterio, Indice, ModoBusqueda, Sobre, Via};

@@ -55,7 +55,11 @@ pub struct SeccionServidor {
     /// Archivo de registro. Sin él, stderr (como servicio de Windows,
     /// `madriguera-servidor.log` junto a la configuración).
     pub registro: Option<PathBuf>,
-    /// Solo se acepta si `escuchar` es una dirección de este equipo.
+    /// Archivo JSONL donde se anota cada escritura hecha (con el cliente).
+    /// Obligatorio si algún cliente puede escribir.
+    pub auditoria: Option<PathBuf>,
+    /// Solo se acepta si `escuchar` es una dirección de este equipo. Sin
+    /// autenticación no se puede escribir.
     #[serde(default)]
     pub sin_autenticacion: bool,
     #[serde(default)]
@@ -80,6 +84,10 @@ pub struct Cliente {
     /// Campos que no ve. Se aplican todas las reglas que coincidan.
     #[serde(default)]
     pub restricciones: Vec<Restriccion>,
+    /// Fuentes en las que puede escribir, por nombre (sin `"*"`). Cada una
+    /// tiene que estar en `fuentes` y en modo `escritura`.
+    #[serde(default)]
+    pub escribir: Vec<String>,
 }
 
 /// Campos ocultos de una tabla para un cliente.
@@ -137,6 +145,7 @@ impl Default for SeccionServidor {
             tls: None,
             sql: None,
             registro: None,
+            auditoria: None,
             sin_autenticacion: false,
             clientes: Vec::new(),
         }
@@ -146,6 +155,10 @@ impl Default for SeccionServidor {
 impl Cliente {
     pub fn puede(&self, fuente: &str) -> bool {
         self.fuentes.iter().any(|f| f == "*" || f == fuente)
+    }
+
+    pub fn puede_escribir(&self, fuente: &str) -> bool {
+        self.escribir.iter().any(|f| f == fuente)
     }
 }
 
@@ -175,7 +188,11 @@ impl SeccionServidor {
         let archivo: Archivo =
             toml::from_str(texto).map_err(|e| format!("sección [servidor]: {e}"))?;
         let mut s = archivo.servidor.unwrap_or_default();
-        let mut rutas: Vec<&mut PathBuf> = s.registro.iter_mut().collect();
+        let mut rutas: Vec<&mut PathBuf> = s
+            .registro
+            .iter_mut()
+            .chain(s.auditoria.iter_mut())
+            .collect();
         if let Some(tls) = &mut s.tls {
             rutas.extend([&mut tls.certificado, &mut tls.clave]);
         }
@@ -241,6 +258,26 @@ impl SeccionServidor {
             for f in &c.fuentes {
                 if f != "*" && fuentes.fuente(f).is_err() {
                     return Err(format!("cliente {}: la fuente {f} no existe", c.nombre));
+                }
+            }
+            for f in &c.escribir {
+                let error = |m: &str| format!("cliente {}, escribir {f:?}: {m}", c.nombre);
+                let def = fuentes
+                    .fuente(f)
+                    .map_err(|_| error("la fuente no existe"))?;
+                if def.def.modo != madriguera::fuentes::Modo::Escritura {
+                    return Err(error(
+                        "la fuente no está en modo escritura (modo = \"escritura\" y prueba_de)",
+                    ));
+                }
+                if !c.puede(f) {
+                    return Err(error("la fuente tampoco está en su lista fuentes"));
+                }
+                if self.auditoria.is_none() {
+                    return Err(error(
+                        "falta auditoria = \"<archivo.jsonl>\" en [servidor]: \
+                         toda escritura se anota",
+                    ));
                 }
             }
             for r in &c.restricciones {

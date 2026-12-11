@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use madriguera::{Configuracion, Tabla};
+use madriguera::{Auditoria, Configuracion, Escritor, Tabla};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::SeccionServidor;
@@ -18,6 +18,8 @@ struct Abierta {
 pub struct Estado {
     pub fuentes: Configuracion,
     pub servidor: SeccionServidor,
+    /// Donde se anotan las escrituras; `None` si nadie puede escribir.
+    pub auditoria: Option<Auditoria>,
     /// Clave: (fuente, nombre de tabla en minúsculas).
     tablas: Mutex<HashMap<(String, String), Abierta>>,
     permisos: Arc<Semaphore>,
@@ -34,8 +36,10 @@ fn nombre_valido(nombre: &str) -> bool {
 impl Estado {
     pub fn nuevo(fuentes: Configuracion, servidor: SeccionServidor) -> Arc<Self> {
         let permisos = Arc::new(Semaphore::new(servidor.max_concurrentes));
+        let auditoria = servidor.auditoria.as_ref().map(Auditoria::nueva);
         Arc::new(Self {
             fuentes,
+            auditoria,
             servidor,
             tablas: Mutex::new(HashMap::new()),
             permisos,
@@ -72,6 +76,39 @@ impl Estado {
         })
         .await
         .map_err(|e| ErrorApi::interno(format!("la consulta terminó de forma anómala: {e}")))?
+    }
+
+    /// Ejecuta `f` con la tabla abierta para escribir (un `Escritor` nuevo
+    /// por petición: cada escritura toma y suelta sus bloqueos), igual que
+    /// [`Self::con_tabla`]. La caché de lectura ve el cambio sola.
+    pub async fn con_escritor<R, F>(
+        self: &Arc<Self>,
+        fuente: &str,
+        tabla: &str,
+        f: F,
+    ) -> Result<R, ErrorApi>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Estado, &mut Escritor) -> Result<R, ErrorApi> + Send + 'static,
+    {
+        if !nombre_valido(tabla) {
+            return Err(ErrorApi::peticion(format!(
+                "nombre de tabla no válido: {tabla:?}"
+            )));
+        }
+        let _permiso = self
+            .permisos
+            .acquire()
+            .await
+            .map_err(|_| ErrorApi::interno("el servidor se está cerrando"))?;
+        let estado = Arc::clone(self);
+        let (fuente, tabla) = (fuente.to_string(), tabla.to_string());
+        tokio::task::spawn_blocking(move || {
+            let mut e = estado.fuentes.fuente(&fuente)?.abrir_escritura(&tabla)?;
+            f(&estado, &mut e)
+        })
+        .await
+        .map_err(|e| ErrorApi::interno(format!("la escritura terminó de forma anómala: {e}")))?
     }
 
     /// Tabla abierta y un permiso de consulta que dura lo que dure quien

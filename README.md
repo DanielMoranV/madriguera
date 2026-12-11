@@ -9,7 +9,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 
 ## Estado
 
-**Fase 6: escritura con FoxPro en vivo, con los mismos bloqueos que VFP 9 (medidos contra VFP real) y probada con VFP escribiendo a la vez. En Linux, la carpeta de red tiene que estar montada con `cache=none`.**
+**Fase 7: la escritura (con los mismos bloqueos que VFP 9, probada con VFP escribiendo a la vez) también desde Python y desde el servidor HTTP, por cliente y con auditoría. En Linux, la carpeta de red tiene que estar montada con `cache=none`.**
 
 | | |
 |---|---|
@@ -20,10 +20,10 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | Fuentes múltiples | `fuente.tabla`, con separación pruebas/producción |
 | CDX | tags, búsqueda exacta, por prefijo y por rango, verificada contra los datos |
 | CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice` |
-| Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas |
-| Servidor | `madriguera-servidor`: API JSON de solo lectura con tokens, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
+| Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas; escritura con `abrir_escritura` |
+| Servidor | `madriguera-servidor`: API JSON con tokens, escritura por cliente en fuentes de pruebas, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
 | SQL | protocolo PostgreSQL (DataFusion) en el servidor: psql, DBeaver, Laravel `pgsql`, pandas; filtros por índice |
-| Escritura (fases 5a a 6) | solo en fuentes de pruebas, con los bloqueos de VFP: altas, cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; simulación por omisión y auditoría — ver [docs/DISENO.md](docs/DISENO.md) |
+| Escritura (fases 5a a 7) | solo en fuentes de pruebas, con los bloqueos de VFP: altas, cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; auditoría; desde la CLI (simula por omisión), Python y HTTP — ver [docs/DISENO.md](docs/DISENO.md) |
 | DBC | lectura de triggers y reglas para proteger la escritura; relaciones y nombres largos pendientes |
 
 Las decisiones de diseño salen de un sistema real en producción; están en
@@ -240,6 +240,16 @@ with madriguera.abrir("/datos/clientes.dbf") as t:
 # Con fuentes configuradas:
 cfg = madriguera.Configuracion("madriguera.toml")
 facturas = cfg.abrir("sisclin.facturas")
+
+# Escritura, solo en fuentes de pruebas (modo = "escritura" y prueba_de):
+with cfg.abrir_escritura("pruebas.clientes", auditoria="auditoria.jsonl") as e:
+    print(e.escribible())  # qué campos y operaciones se pueden usar
+    r = e.cambiar(12, {"TELEFONO": "600123123", "SALDO": Decimal("10.50")},
+                  si_coincide={"CODIGO": "C0012"})
+    print(r["cambios"])    # {"TELEFONO": {"antes": "", "despues": "600123123"}, ...}
+    e.agregar({"CODIGO": "C9999", "ALTA": date.today()})
+    e.borrar(13)
+    e.recuperar(13, simular=True)  # calcula el resultado sin escribir
 ```
 
 Detalles:
@@ -257,6 +267,13 @@ Detalles:
 - Las excepciones derivan de `madriguera.MadrigueraError`; `Ocupado` y
   `ArchivoCambio` indican que hay que reintentar. Un archivo inexistente es
   `FileNotFoundError`.
+- Escritura: se aplica salvo con `simular=True`. `None` es NULL si el campo
+  lo admite y, si no, el campo en blanco; en campos numéricos, fecha y
+  lógicos también vale un texto (`"12.50"`, `"2026-03-04"`, `"T"`). Lo que
+  no cabe o no se puede mantener se rechaza sin escribir nada
+  (`ValorNoValido`, `EscrituraNoPermitida`); `si_coincide` que no coincide es
+  `RegistroCambio`, y un bloqueo de FoxPro de más de `espera_bloqueo`
+  segundos, `Bloqueado` (reintentar).
 - **Cerrar las tablas** (`with` o `cerrar()`) en procesos de larga duración:
   en Windows, un archivo abierto impide a FoxPro usarlo en exclusiva (`PACK`,
   `REINDEX`).

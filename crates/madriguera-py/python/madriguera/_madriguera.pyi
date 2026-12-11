@@ -12,6 +12,10 @@ Valor = Union[str, int, float, Decimal, bool, date, datetime, bytes, "Invalido",
 memo vacíos) son None. Un texto en blanco es ""."""
 
 Buscable = Union[str, int, float, Decimal, bool, date, datetime]
+Escribible = Union[str, int, float, Decimal, bool, date, datetime, bytes, None]
+"""Valor para escribir. None es NULL si el campo lo admite; si no, el campo
+en blanco. Un texto en un campo numérico, fecha o lógico se interpreta
+("12.50", "2026-03-04", "2026-03-04T10:20:30", "T")."""
 Conteo = Literal["fisico", "cabecera"]
 Recorte = Literal["ninguno", "derecha", "ambos"]
 Modo = Literal["auto", "indice", "verificar", "recorrido"]
@@ -27,6 +31,16 @@ class IndiceInconsistente(MadrigueraError): ...
 class ExpresionNoSoportada(MadrigueraError): ...
 class BusquedaInvalida(MadrigueraError): ...
 class ConfiguracionInvalida(MadrigueraError): ...
+class Bloqueado(MadrigueraError):
+    """Otro usuario tiene bloqueado lo que hay que escribir. No se escribió
+    nada; reintentar."""
+class EscrituraNoPermitida(MadrigueraError):
+    """La tabla o el campo no se puede escribir sin romper algo que el motor
+    no mantiene. No se escribió nada."""
+class ValorNoValido(MadrigueraError):
+    """El valor no cabe en el campo o no corresponde a su tipo."""
+class RegistroCambio(MadrigueraError):
+    """El registro no tiene los valores de `si_coincide`."""
 
 class Invalido:
     """Valor que no se pudo interpretar; es falso en contexto booleano."""
@@ -67,8 +81,24 @@ def abrir(
 ) -> "Tabla":
     """Abre una tabla por ruta o por nombre `fuente.tabla`."""
 
+def abrir_escritura(
+    tabla: str,
+    *,
+    config: Union[Ruta, "Configuracion", None] = None,
+    espera_bloqueo: float = 3.0,
+    auditoria: Optional[Ruta] = None,
+) -> "Escritor":
+    """Abre `fuente.tabla` de una fuente en modo escritura (copia de pruebas)."""
+
 class Configuracion:
     def __init__(self, ruta: Ruta) -> None: ...
+    def abrir_escritura(
+        self,
+        nombre: str,
+        *,
+        espera_bloqueo: float = 3.0,
+        auditoria: Optional[Ruta] = None,
+    ) -> "Escritor": ...
     def fuentes(self) -> list[dict[str, Any]]: ...
     def tablas(self, fuente: str) -> list[str]: ...
     def abrir(
@@ -167,3 +197,40 @@ class LectorArrow:
         """Lee todo a un pyarrow.Table."""
     def pandas(self) -> Any:
         """Lee todo a un pandas.DataFrame."""
+
+class Escritor:
+    """Tabla de una fuente de pruebas abierta para escribir, con los bloqueos
+    de Visual FoxPro 9. Las escrituras se aplican salvo con `simular=True`."""
+    @property
+    def nombre(self) -> str: ...
+    @property
+    def cerrado(self) -> bool: ...
+    def escribible(self) -> dict[str, Any]: ...
+    def cambiar(
+        self,
+        recno: int,
+        valores: dict[str, Escribible],
+        *,
+        si_coincide: Optional[dict[str, Escribible]] = None,
+        simular: bool = False,
+    ) -> dict[str, Any]: ...
+    def borrar(
+        self,
+        recno: int,
+        *,
+        si_coincide: Optional[dict[str, Escribible]] = None,
+        simular: bool = False,
+    ) -> dict[str, Any]: ...
+    def recuperar(
+        self,
+        recno: int,
+        *,
+        si_coincide: Optional[dict[str, Escribible]] = None,
+        simular: bool = False,
+    ) -> dict[str, Any]: ...
+    def agregar(
+        self, valores: Optional[dict[str, Escribible]] = None, *, simular: bool = False
+    ) -> dict[str, Any]: ...
+    def cerrar(self) -> None: ...
+    def __enter__(self) -> "Escritor": ...
+    def __exit__(self, *args: object) -> bool: ...

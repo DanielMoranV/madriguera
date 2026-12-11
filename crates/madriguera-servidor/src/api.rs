@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use madriguera::dbf::Registro;
 use madriguera::expr::Tipo;
@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::config::Cliente;
 use crate::error::ErrorApi;
+use crate::escritura;
 use crate::estado::Estado;
 use crate::vista::Vista;
 
@@ -29,10 +30,25 @@ pub fn app(estado: Arc<Estado>) -> Router {
         .route("/fuentes", get(fuentes))
         .route("/fuentes/{fuente}/tablas", get(tablas))
         .route("/fuentes/{fuente}/tablas/{tabla}", get(info_tabla))
-        .route("/fuentes/{fuente}/tablas/{tabla}/registros", get(registros))
+        .route(
+            "/fuentes/{fuente}/tablas/{tabla}/registros",
+            get(registros).post(escritura::agregar),
+        )
         .route(
             "/fuentes/{fuente}/tablas/{tabla}/registros/{numero}",
-            get(registro),
+            get(registro).patch(escritura::cambiar),
+        )
+        .route(
+            "/fuentes/{fuente}/tablas/{tabla}/registros/{numero}/borrar",
+            post(escritura::borrar),
+        )
+        .route(
+            "/fuentes/{fuente}/tablas/{tabla}/registros/{numero}/recuperar",
+            post(escritura::recuperar),
+        )
+        .route(
+            "/fuentes/{fuente}/tablas/{tabla}/escribible",
+            get(escritura::escribible),
         )
         .route(
             "/fuentes/{fuente}/tablas/{tabla}/buscar",
@@ -75,6 +91,7 @@ async fn autenticar(State(estado): State<Arc<Estado>>, mut req: Request, next: N
             token_sha256: String::new(),
             fuentes: vec!["*".into()],
             restricciones: Vec::new(),
+            escribir: Vec::new(),
         }
     } else {
         let token = req

@@ -10,8 +10,8 @@ use madriguera::dbf::{Campo, Registro, Tabla};
 use madriguera::expr::Tipo;
 use madriguera::indice::{valor_desde_texto, InformeValidacion, TagIndice};
 use madriguera::{
-    Cambio, Codepage, Configuracion, Criterio, Ejecucion, Escritor, ModoBusqueda, OpcionesApertura,
-    Sobre, Valor, Via,
+    Auditoria, Codepage, Configuracion, Criterio, Ejecucion, Escritor, ModoBusqueda,
+    OpcionesApertura, Sobre, Valor, Via,
 };
 use serde_json::{json, Map, Value};
 
@@ -520,15 +520,7 @@ fn mostrar_escribible(e: &Escritor, json: bool) -> Res<()> {
         .filter(|n| !bloqueados.contains_key(*n))
         .collect();
     if json {
-        let v = json!({
-            "tabla": e.tabla().ruta().display().to_string(),
-            "cambios": e.bloqueo_cambios().map_or(json!(true), |m| json!({"no": m})),
-            "bajas": e.bloqueo_bajas().map_or(json!(true), |m| json!({"no": m})),
-            "altas": e.bloqueo_altas().map_or(json!(true), |m| json!({"no": m})),
-            "obligatorios_alta": e.obligatorios_alta(),
-            "campos_libres": if e.bloqueo_cambios().is_some() { json!([]) } else { json!(libres) },
-            "campos_bloqueados": bloqueados,
-        });
+        let v = e.escribible();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
@@ -718,16 +710,16 @@ fn escribir(
         Operacion::Borrar => e.borrar(numero, esperado.as_ref(), ejecucion)?,
         Operacion::Recuperar => e.recuperar(numero, esperado.as_ref(), ejecucion)?,
     };
-    let informe = informe_cambio(tabla, op, &cambio, aplicar.aplicar);
+    let informe = cambio.informe(tabla, op.nombre(), aplicar.aplicar);
     println!("{}", serde_json::to_string_pretty(&informe)?);
 
-    auditar(informe, cambio.escrito, aplicar, ruta_config)
+    auditar(&informe, cambio.escrito, aplicar, ruta_config)
 }
 
 /// Añade la línea de auditoría de una escritura hecha, o dice que no se
 /// escribió nada.
 fn auditar(
-    informe: Value,
+    informe: &Value,
     escrito: bool,
     aplicar: &Aplicar,
     ruta_config: Option<&Path>,
@@ -740,24 +732,7 @@ fn auditar(
                 .map(|p| p.join("madriguera-auditoria.jsonl"))
                 .unwrap_or_else(|| PathBuf::from("madriguera-auditoria.jsonl")),
         };
-        let mut linea = informe;
-        linea["fecha"] = json!(chrono::Local::now().to_rfc3339());
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&ruta)
-            .map_err(|err| {
-                format!(
-                    "se escribió el registro pero no la auditoría en {}: {err}",
-                    ruta.display()
-                )
-            })?;
-        writeln!(f, "{}", serde_json::to_string(&linea)?).map_err(|err| {
-            format!(
-                "se escribió el registro pero no la auditoría en {}: {err}",
-                ruta.display()
-            )
-        })?;
+        Auditoria::nueva(&ruta).anotar(informe, None)?;
         eprintln!("escrito; auditoría en {}", ruta.display());
     } else if aplicar.aplicar {
         eprintln!("sin cambios: el registro ya tenía esos valores");
@@ -799,40 +774,9 @@ fn agregar(
         Ejecucion::Simular
     };
     let alta = e.agregar(&pares, ejecucion)?;
-    let valores: Map<String, Value> = alta
-        .registro
-        .pares()
-        .map(|(c, v)| (c.to_string(), json!(v)))
-        .collect();
-    let informe = json!({
-        "tabla": tabla,
-        "operacion": "agregar",
-        "recno": alta.numero,
-        "aplicar": aplicar.aplicar,
-        "escrito": alta.escrito,
-        "valores": valores,
-    });
+    let informe = alta.informe(tabla, aplicar.aplicar);
     println!("{}", serde_json::to_string_pretty(&informe)?);
-    auditar(informe, alta.escrito, aplicar, ruta_config)
-}
-
-fn informe_cambio(tabla: &str, op: Operacion, c: &Cambio, aplicar: bool) -> Value {
-    let mut cambios = Map::new();
-    for (campo, antes, despues) in c.diferencias() {
-        cambios.insert(
-            campo.to_string(),
-            json!({ "antes": antes, "despues": despues }),
-        );
-    }
-    json!({
-        "tabla": tabla,
-        "operacion": op.nombre(),
-        "recno": c.numero,
-        "aplicar": aplicar,
-        "escrito": c.escrito,
-        "borrado": { "antes": c.antes.borrado, "despues": c.despues.borrado },
-        "cambios": cambios,
-    })
+    auditar(&informe, alta.escrito, aplicar, ruta_config)
 }
 
 fn cargar_config(explicita: Option<&Path>) -> Res<Option<Configuracion>> {

@@ -92,6 +92,17 @@ impl Cambio {
     }
 }
 
+/// Qué hacer con un NULL ([`Valor::Nulo`]) en un campo que no lo admite, al
+/// adaptar un valor con [`Escritor::adaptar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TratoNulo {
+    /// Se queda como NULL, y la escritura lo rechaza.
+    Estricto,
+    /// El campo en blanco (como `BLANK` en VFP). Para quien no distingue
+    /// NULL de vacío: `None` en Python, `null` en JSON.
+    OBlanco,
+}
+
 /// Propiedades del DBC que no afectan a la escritura.
 const PROPIEDADES_TABLA_INOCUAS: &[u8] = &[
     propiedad::RUTA,
@@ -305,6 +316,133 @@ impl Escritor {
     /// Campos que no se pueden cambiar y por qué.
     pub fn campos_bloqueados(&self) -> &BTreeMap<String, String> {
         &self.bloqueo_campos
+    }
+
+    /// Convierte un valor «suelto» (texto de un formulario, número de JSON,
+    /// `float` de Python...) al que pide el tipo del campo:
+    ///
+    /// - un texto en un campo numérico, fecha, fecha y hora o lógico se
+    ///   interpreta como [`crate::indice::valor_desde_texto`]; vacío, en
+    ///   blanco;
+    /// - un doble en un campo `N`, `F` o `Y` pasa a decimal por su forma más
+    ///   corta (`0.1`, no `0.1000000000000000055…`);
+    /// - una fecha y hora a medianoche, en un campo fecha, pasa a fecha;
+    /// - NULL en un campo que no lo admite, según `nulo`.
+    ///
+    /// Lo demás se deja como está: si no cabe o no corresponde, lo rechaza la
+    /// escritura con [`Error::ValorNoValido`].
+    pub fn adaptar(&self, campo: &str, valor: Valor, nulo: TratoNulo) -> Resultado<Valor> {
+        use TipoCampo::*;
+        let def = self.campo(campo)?;
+        let no_valido = |motivo: String| Error::ValorNoValido {
+            campo: def.nombre.clone(),
+            motivo,
+        };
+        Ok(match (def.tipo, valor) {
+            (_, Valor::Nulo) if !def.admite_nulo() && nulo == TratoNulo::OBlanco => Valor::Vacio,
+            (
+                Numerico | Flotante | Entero | Doble | Moneda | Fecha | FechaHora | Logico,
+                Valor::Texto(t),
+            ) if t.trim().is_empty() => Valor::Vacio,
+            (Numerico | Flotante | Entero | Doble | Moneda, Valor::Texto(t)) => {
+                crate::indice::valor_desde_texto(crate::expr::Tipo::Numerico, &t)
+                    .map_err(|_| no_valido(format!("{t:?} no es un número")))?
+            }
+            (Fecha, Valor::Texto(t)) => {
+                crate::indice::valor_desde_texto(crate::expr::Tipo::Fecha, &t)
+                    .map_err(|_| no_valido(format!("{t:?} no es una fecha AAAA-MM-DD")))?
+            }
+            (FechaHora, Valor::Texto(t)) => {
+                crate::indice::valor_desde_texto(crate::expr::Tipo::FechaHora, &t)
+                    .or_else(|_| crate::indice::valor_desde_texto(crate::expr::Tipo::Fecha, &t))
+                    .map_err(|_| {
+                        no_valido(format!(
+                            "{t:?} no es una fecha y hora AAAA-MM-DDTHH:MM:SS ni una fecha"
+                        ))
+                    })?
+            }
+            (Logico, Valor::Texto(t)) => {
+                crate::indice::valor_desde_texto(crate::expr::Tipo::Logico, &t)
+                    .map_err(|_| no_valido(format!("{t:?} no es un lógico (T o F)")))?
+            }
+            (Numerico | Flotante | Moneda, Valor::Doble(f)) => {
+                if !f.is_finite() {
+                    return Err(no_valido(format!("{f} no es un número finito")));
+                }
+                Valor::Numero(
+                    f.to_string()
+                        .parse::<rust_decimal::Decimal>()
+                        .map_err(|_| no_valido(format!("{f} no cabe en un decimal")))?,
+                )
+            }
+            (Fecha, Valor::FechaHora(fh)) if fh.time() == chrono::NaiveTime::MIN => {
+                Valor::Fecha(fh.date())
+            }
+            (_, v) => v,
+        })
+    }
+
+    /// Comprueba que el registro `numero` tiene ahora esos valores (los
+    /// mismos bytes que escribiría VFP con ellos; NULL solo coincide con NULL)
+    /// y lo devuelve entero, para pasarlo como `esperado` a [`Self::cambiar`],
+    /// [`Self::borrar`] o [`Self::recuperar`]: así se vuelve a comprobar bajo
+    /// los bloqueos que nadie lo tocó entretanto. Si no coincide,
+    /// [`Error::RegistroCambio`].
+    pub fn coincide(&mut self, numero: u32, campos: &[(&str, Valor)]) -> Resultado<Registro> {
+        self.tabla.refrescar()?;
+        let crudo = self.leer_crudo(numero)?;
+        let registro = self.tabla.decodificar(numero, &crudo)?;
+        let cab = self.tabla.cabecera();
+        let codepage = self.tabla.codepage();
+        for (nombre, valor) in campos {
+            let campo = self.campo(nombre)?;
+            let clave = campo.nombre.clone();
+            let no_valido = |motivo| Error::ValorNoValido {
+                campo: clave.clone(),
+                motivo,
+            };
+            let es_nulo = match (campo.bit_nulo, cab.indice_nullflags) {
+                (Some(bit), Some(i)) => {
+                    let byte = cab.campos[i].desplazamiento + bit / 8;
+                    crudo.get(byte).is_some_and(|b| b & (1 << (bit % 8)) != 0)
+                }
+                _ => false,
+            };
+            let igual = if matches!(valor, Valor::Nulo) || es_nulo {
+                matches!(valor, Valor::Nulo) && es_nulo
+            } else if campo.tipo.usa_memo() {
+                let datos = datos_memo(campo, valor, codepage).map_err(no_valido)?;
+                let actual = self.tabla.memo_crudo(&crudo, &clave)?.unwrap_or_default();
+                datos == actual
+            } else {
+                let cod = codificar(campo, valor, codepage).map_err(no_valido)?;
+                cod.bytes[..] == crudo[campo.desplazamiento..campo.desplazamiento + campo.longitud]
+            };
+            if !igual {
+                let actual = registro.valor(&clave).unwrap_or(&Valor::Nulo);
+                return Err(Error::RegistroCambio {
+                    tabla: self.tabla.ruta().to_path_buf(),
+                    numero,
+                    motivo: format!("{clave}: se esperaba {valor:?} y hay {actual:?}"),
+                });
+            }
+        }
+        Ok(registro)
+    }
+
+    /// Campo de usuario (no de sistema) por nombre, sin distinguir mayúsculas.
+    fn campo(&self, nombre: &str) -> Resultado<&crate::dbf::Campo> {
+        self.tabla
+            .cabecera()
+            .campos
+            .iter()
+            .find(|c| c.nombre.eq_ignore_ascii_case(nombre) && !c.es_sistema())
+            .ok_or_else(|| {
+                Error::BusquedaInvalida(format!(
+                    "no existe el campo {}",
+                    nombre.to_ascii_uppercase()
+                ))
+            })
     }
 
     fn calcular_bloqueos(&mut self) {

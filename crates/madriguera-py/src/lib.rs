@@ -1,10 +1,12 @@
 //! Módulo de Python `madriguera._madriguera`.
 //!
-//! Expone tablas, búsquedas por índice y lectura en Arrow. Las lecturas de
+//! Expone tablas, búsquedas por índice, lectura en Arrow y escritura en
+//! fuentes de pruebas. Las lecturas de
 //! archivos se hacen sin el GIL, para que otros hilos de Python sigan
 //! trabajando mientras se espera a la red.
 
 mod arrow;
+mod escritura;
 mod valores;
 
 use std::path::Path;
@@ -78,6 +80,33 @@ create_exception!(
     MadrigueraError,
     "Archivo de configuración de fuentes con errores."
 );
+create_exception!(
+    madriguera,
+    Bloqueado,
+    MadrigueraError,
+    "Otro usuario (FoxPro u otro proceso) tiene bloqueado lo que hay que escribir. \
+     No se escribió nada; reintentar."
+);
+create_exception!(
+    madriguera,
+    EscrituraNoPermitida,
+    MadrigueraError,
+    "La tabla o el campo no se puede escribir sin romper algo que el motor no mantiene. \
+     No se escribió nada."
+);
+create_exception!(
+    madriguera,
+    ValorNoValido,
+    MadrigueraError,
+    "El valor no cabe en el campo o no corresponde a su tipo. No se escribió nada."
+);
+create_exception!(
+    madriguera,
+    RegistroCambio,
+    MadrigueraError,
+    "El registro no tiene los valores esperados (si_coincide): otro lo cambió. \
+     No se escribió nada."
+);
 
 /// Convierte un error del motor en la excepción de Python que corresponde.
 pub(crate) fn error_py(e: Error) -> PyErr {
@@ -99,6 +128,10 @@ pub(crate) fn error_py(e: Error) -> PyErr {
         Error::RegistroFueraDeRango { .. } => PyIndexError::new_err(m),
         Error::CodepageNoSoportada(_) => PyValueError::new_err(m),
         Error::Configuracion(_) => ConfiguracionInvalida::new_err(m),
+        Error::Bloqueado { .. } => Bloqueado::new_err(m),
+        Error::EscrituraNoPermitida { .. } => EscrituraNoPermitida::new_err(m),
+        Error::ValorNoValido { .. } => ValorNoValido::new_err(m),
+        Error::RegistroCambio { .. } => RegistroCambio::new_err(m),
         _ => MadrigueraError::new_err(m),
     }
 }
@@ -204,7 +237,27 @@ fn abrir(
         let t = py.detach(|| Tabla::abrir_con(&tabla, op)).py_err()?;
         return Ok(PyTabla::nueva(t));
     }
-    let cfg: Arc<Configuracion> = match config {
+    let cfg = configuracion(py, config, &texto)?;
+    abrir_en(
+        py,
+        &cfg,
+        &texto,
+        codepage,
+        codepage_por_omision,
+        conteo,
+        recorte,
+        memo,
+    )
+}
+
+/// La configuración de `config` (ruta u objeto `Configuracion`) o, si no se
+/// da, la de `MADRIGUERA_CONFIG`.
+pub(crate) fn configuracion(
+    py: Python<'_>,
+    config: Option<&Bound<'_, PyAny>>,
+    tabla: &str,
+) -> PyResult<Arc<Configuracion>> {
+    Ok(match config {
         Some(c) => {
             if let Ok(c) = c.cast::<PyConfiguracion>() {
                 Arc::clone(&c.get().cfg)
@@ -217,22 +270,12 @@ fn abrir(
             Some(ruta) => Arc::new(py.detach(|| Configuracion::cargar(&ruta)).py_err()?),
             None => {
                 return Err(PyFileNotFoundError::new_err(format!(
-                    "{texto:?} no es un archivo y no hay configuración de fuentes \
+                    "{tabla:?} no es un archivo y no hay configuración de fuentes \
                      (parámetro config o variable MADRIGUERA_CONFIG)"
                 )))
             }
         },
-    };
-    abrir_en(
-        py,
-        &cfg,
-        &texto,
-        codepage,
-        codepage_por_omision,
-        conteo,
-        recorte,
-        memo,
-    )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -271,6 +314,8 @@ fn _madriguera(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(abrir, m)?)?;
+    m.add_function(wrap_pyfunction!(escritura::abrir_escritura, m)?)?;
+    m.add_class::<escritura::PyEscritor>()?;
     m.add_class::<PyTabla>()?;
     m.add_class::<PyConfiguracion>()?;
     m.add_class::<PyBusqueda>()?;
@@ -292,6 +337,13 @@ fn _madriguera(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "ConfiguracionInvalida",
         py.get_type::<ConfiguracionInvalida>(),
     )?;
+    m.add("Bloqueado", py.get_type::<Bloqueado>())?;
+    m.add(
+        "EscrituraNoPermitida",
+        py.get_type::<EscrituraNoPermitida>(),
+    )?;
+    m.add("ValorNoValido", py.get_type::<ValorNoValido>())?;
+    m.add("RegistroCambio", py.get_type::<RegistroCambio>())?;
     Ok(())
 }
 
@@ -360,6 +412,18 @@ impl PyConfiguracion {
             recorte,
             memo,
         )
+    }
+
+    /// Abre `fuente.tabla` para escribir. Ver `madriguera.abrir_escritura`.
+    #[pyo3(signature = (nombre, *, espera_bloqueo=3.0, auditoria=None))]
+    fn abrir_escritura(
+        &self,
+        py: Python<'_>,
+        nombre: &str,
+        espera_bloqueo: f64,
+        auditoria: Option<std::path::PathBuf>,
+    ) -> PyResult<escritura::PyEscritor> {
+        escritura::abrir_en(py, &self.cfg, nombre, espera_bloqueo, auditoria)
     }
 
     fn __repr__(&self) -> String {

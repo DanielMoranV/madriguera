@@ -9,6 +9,10 @@ import madriguera
 with madriguera.abrir("/datos/clientes.dbf") as t:
     b = t.buscar("NUM_DOC", "0000012345")
     tabla = t.arrow(sin_borrados=True).pyarrow()
+
+# Escritura, solo en fuentes de pruebas de una configuración:
+with madriguera.abrir_escritura("pruebas.clientes", config="madriguera.toml") as e:
+    e.cambiar(12, {"TELEFONO": "600123123"})
 ```
 
 Documentación completa en el README del repositorio.

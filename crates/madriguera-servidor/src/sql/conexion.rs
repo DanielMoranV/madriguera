@@ -350,6 +350,7 @@ impl Consultas {
                 token_sha256: String::new(),
                 fuentes: vec!["*".into()],
                 restricciones: Vec::new(),
+                escribir: Vec::new(),
             }
         } else {
             self.estado

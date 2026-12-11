@@ -206,6 +206,19 @@ permisos por fuente; TLS recomendado si viajan datos personales.
    no aplica (20m). Probado con VFP escribiendo a la vez durante un minuto
    (`docs/vfp/6_convivencia.prg` y `.py`): ninguna escritura perdida y el
    índice correcto tras cada paso.
+7. **Escritura desde Python y desde el servidor** — *hecha*. El mismo
+   `Escritor` en `madriguera.abrir_escritura` / `Escritor` (Python) y en
+   `POST/PATCH …/registros` (HTTP). A diferencia de la CLI, aplican por
+   omisión (`simular` para no escribir). Los valores sueltos (texto de un
+   formulario, `float`, `None`/`null`) se adaptan al tipo del campo
+   (`Escritor::adaptar`); `None` es NULL o, si el campo no lo admite, en
+   blanco. Concurrencia optimista opcional con `si_coincide`
+   (`Escritor::coincide`: mismos bytes que escribiría VFP, y luego el
+   registro entero se vuelve a comprobar bajo los bloqueos). En el servidor,
+   permiso por cliente (`escribir`, solo fuentes en modo escritura), campos
+   ocultos que tampoco existen al escribir y auditoría obligatoria con el
+   cliente. CLI, Python y servidor comparten el informe y la auditoría
+   (`auditoria.rs`).
 
 ## Pruebas
 

@@ -109,6 +109,10 @@ pub enum Error {
         numero: u32,
         motivo: String,
     },
+
+    /// La escritura se hizo pero su línea de auditoría no se pudo guardar.
+    #[error("se escribió el registro pero no la auditoría en {ruta}: {motivo}")]
+    Auditoria { ruta: PathBuf, motivo: String },
 }
 
 impl Error {

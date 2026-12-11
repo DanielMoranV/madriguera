@@ -1,12 +1,15 @@
 //! Servidor HTTP/JSON de Madriguera para la red local.
 //!
-//! Solo lectura. Cada cliente se identifica con un token y solo ve las
-//! fuentes que tiene permitidas. Ver `docs/SERVIDOR.md`.
+//! Cada cliente se identifica con un token y solo ve las fuentes que tiene
+//! permitidas. Solo escribe en las fuentes de pruebas de su lista
+//! `escribir`, y cada escritura se anota en la auditoría. Ver
+//! `docs/SERVIDOR.md`.
 
 mod api;
 pub mod bitacora;
 pub mod config;
 pub mod error;
+mod escritura;
 pub mod estado;
 mod exportar;
 #[cfg(feature = "sql")]

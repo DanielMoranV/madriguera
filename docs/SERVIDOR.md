@@ -1,7 +1,8 @@
 # Servidor HTTP/JSON
 
-`madriguera-servidor` publica las tablas en la red local como una API JSON de
-**solo lectura** y, opcionalmente, por el **protocolo de PostgreSQL** para
+`madriguera-servidor` publica las tablas en la red local como una API JSON
+(de lectura, y de [escritura](#escritura) en las fuentes de pruebas para los
+clientes que lo tengan permitido) y, opcionalmente, por el **protocolo de PostgreSQL** para
 consultas SQL (ver [SQL](#sql-protocolo-postgresql)). Sirve a cualquier lenguaje con un cliente HTTP: PHP/Laravel,
 .NET, JavaScript, Python sin la librería nativa...
 
@@ -56,7 +57,8 @@ Los clientes ya no necesitan acceso a la carpeta.
 | `max_concurrentes` | `16` | Consultas leyendo archivos a la vez; el resto espera. |
 | `max_registros` | `10000` | Máximo de registros por respuesta. |
 | `max_valores` | `1000` | Máximo de valores en una búsqueda múltiple. |
-| `sin_autenticacion` | `false` | Solo se acepta escuchando en `127.0.0.1`. |
+| `sin_autenticacion` | `false` | Solo se acepta escuchando en `127.0.0.1`. Sin autenticación no se puede escribir. |
+| `auditoria` | — | Archivo JSONL (relativo a la configuración) donde se anota cada escritura. Obligatorio si algún cliente tiene `escribir`. |
 | `registro` | stderr | Archivo de registro (relativo a la configuración). Se rota a los 10 MiB dejando `<archivo>.1`. Como servicio de Windows, por omisión `madriguera-servidor.log` junto a la configuración. |
 
 ## Seguridad
@@ -67,8 +69,11 @@ Los clientes ya no necesitan acceso a la carpeta.
 - **TLS**: muy recomendable fuera de `127.0.0.1`, porque son datos clínicos. Sirve un
   certificado de la CA interna o uno autofirmado distribuido a los clientes.
   `comprobar` y el arranque avisan si se escucha en la red sin TLS.
-- **Solo lectura**: no hay ninguna ruta que escriba, aunque la fuente tenga
-  `modo = "escritura"`.
+- **Escritura solo en fuentes de pruebas y por cliente**: un cliente escribe
+  únicamente en las fuentes de su lista `escribir`, que tienen que estar en
+  `modo = "escritura"` (copias de pruebas, con `prueba_de`). El servidor no
+  arranca si no es así. Cada escritura se anota en `auditoria` con el
+  cliente. Ver [Escritura](#escritura).
 - **Registro**: una línea por petición (en stderr o en el archivo de
   `registro`) con cliente, ruta, código y tiempo. No se registran los parámetros de búsqueda, porque pueden contener
   documentos o nombres.
@@ -138,6 +143,11 @@ extensión y sin distinguir mayúsculas.
 | `GET …/{tabla}/indices` | Tags del CDX. |
 | `GET …/{tabla}/validar` | Compara los índices con los datos (lee todo: diagnóstico). |
 | `GET …/{tabla}/exportar` | Tabla completa o un tramo en JSONL, CSV o Arrow, en streaming. |
+| `GET …/{tabla}/escribible` | Qué se puede escribir en la tabla. Solo con permiso de escritura. |
+| `POST …/{tabla}/registros` | Alta. |
+| `PATCH …/{tabla}/registros/{n}` | Cambio de campos. |
+| `POST …/{tabla}/registros/{n}/borrar` | Baja lógica (`DELETE`). |
+| `POST …/{tabla}/registros/{n}/recuperar` | Quita la marca de borrado (`RECALL`). |
 
 ### Registros
 
@@ -222,6 +232,81 @@ incompleta, nunca un archivo truncado que parezca bueno. Una exportación
 ocupa una de las `max_concurrentes` consultas mientras dura; si el cliente se
 desconecta, se detiene.
 
+### Escritura
+
+Solo para clientes con la fuente en `escribir`, y solo en fuentes de pruebas:
+
+```toml
+[fuentes.sisclin]
+ruta = "/mnt/sisclin"
+
+[fuentes.pruebas]
+ruta = "/mnt/sistemas/SoporteTi/sisclin"
+modo = "escritura"
+prueba_de = "sisclin"
+
+[servidor]
+auditoria = "madriguera-auditoria.jsonl"
+
+[[servidor.clientes]]
+nombre = "laravel"
+token_sha256 = "…"
+fuentes = ["sisclin", "pruebas"]
+escribir = ["pruebas"]
+```
+
+Cada petición toma los mismos bloqueos que Visual FoxPro 9, escribe y los
+suelta, así que se puede escribir con FoxPro trabajando en la misma tabla.
+Mantiene el CDX y los memos como VFP. Lo que el motor aún no sabe mantener
+(tags `FOR`, `UNIQUE` o descendentes, triggers y reglas del DBC, campos
+general) se rechaza con `422 escritura_no_permitida` sin escribir nada;
+`GET …/escribible` dice de antemano qué campos y operaciones se pueden usar.
+En Linux, la carpeta tiene que estar montada con `cache=none`
+(`docs/LECCIONES.md`, 20m): si no, el servidor rechaza la escritura.
+
+```bash
+# Cambio de campos; con si_coincide, solo si el registro sigue teniendo esos valores.
+curl -X PATCH "$URL/fuentes/pruebas/tablas/sc0011/registros/12" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"valores": {"TELEFONO": "600123123", "IMPORTE": 12.5}, "si_coincide": {"NUM_DOC": "0000012345"}}'
+
+# Alta: los campos que no se den quedan en blanco, como en VFP.
+curl -X POST "$URL/fuentes/pruebas/tablas/sc0011/registros" … -d '{"valores": {"NUM_DOC": "0000099999"}}'
+
+# Baja y recuperación (el cuerpo es opcional).
+curl -X POST "$URL/fuentes/pruebas/tablas/sc0011/registros/12/borrar" -H "Authorization: Bearer $TOKEN"
+```
+
+Respuesta de un cambio, baja o recuperación (de un alta: `valores` con el
+registro entero en lugar de `cambios` y `borrado`):
+
+```json
+{"tabla": "pruebas.sc0011", "operacion": "cambiar", "recno": 12, "aplicar": true, "escrito": true,
+ "borrado": {"antes": false, "despues": false},
+ "cambios": {"TELEFONO": {"antes": "", "despues": "600123123"}}}
+```
+
+- **Se aplica por omisión.** Con `"simular": true` se calcula la respuesta
+  sin tocar nada. `escrito` es `false` al simular y cuando el registro ya
+  tenía esos valores; solo lo escrito se anota en la auditoría.
+- **Valores**: textos, números, `true`/`false` y `null`. `null` es NULL si el
+  campo lo admite y, si no, el campo en blanco (como `BLANK`). En campos
+  numéricos, fecha y lógicos también vale un texto: `"12.50"`,
+  `"2026-03-04"`, `"2026-03-04T10:20:30"`, `"T"`. Un valor que no cabe se
+  rechaza (`valor_no_valido`), nunca se recorta ni redondea. Los campos y
+  memos binarios no se pueden escribir por HTTP.
+- **`si_coincide`** (opcional): `{CAMPO: valor}` que el registro debe tener;
+  se compara byte a byte como lo guardaría VFP. Si no coincide, o si otro lo
+  cambia mientras se escribe, `409 registro_cambio` y no se escribe nada.
+- **Campos ocultos**: no existen tampoco al escribir (pedirlos en `valores` o
+  `si_coincide` da el error de un campo inexistente) y no salen en la
+  respuesta. Un alta los deja en blanco. La auditoría sí guarda el registro
+  entero.
+- **Auditoría**: una línea JSON por escritura con la respuesta completa, la
+  `fecha` y el `cliente`.
+- `503 bloqueado` (con `Retry-After`): FoxPro tuvo bloqueado el registro o el
+  índice más de 3 segundos. No se escribió nada: se puede reintentar.
+
 ### Errores
 
 ```json
@@ -230,13 +315,14 @@ desconecta, se detiene.
 
 | Código HTTP | `error` |
 |---|---|
-| 400 | `peticion_invalida`, `busqueda_invalida`, `expresion_no_soportada` |
+| 400 | `peticion_invalida`, `busqueda_invalida`, `expresion_no_soportada`, `valor_no_valido` |
 | 401 | `no_autenticado` |
-| 403 | `sin_permiso` |
+| 403 | `sin_permiso`, `sin_permiso_escritura` |
 | 404 | `fuente_inexistente`, `no_encontrado`, `registro_inexistente`, `sin_indice`, `tag_inexistente`, `ruta_inexistente` |
-| 409 | `nombre_ambiguo` (dos archivos que solo difieren en mayúsculas) |
-| 500 | `indice_invalido`, `indice_inconsistente`, `datos_invalidos`, `interno` |
-| 503 | `ocupado`, `archivo_cambio` (con `Retry-After`) |
+| 409 | `nombre_ambiguo` (dos archivos que solo difieren en mayúsculas), `registro_cambio` |
+| 422 | `escritura_no_permitida` |
+| 500 | `indice_invalido`, `indice_inconsistente`, `datos_invalidos`, `auditoria` (se escribió pero no se pudo anotar), `interno` |
+| 503 | `ocupado`, `archivo_cambio`, `bloqueado` (con `Retry-After`) |
 
 ## Laravel
 
@@ -288,6 +374,19 @@ class Madriguera
             ]))
             ->throw()
             ->json('resultados');
+    }
+
+    /** Cambia campos de un registro de una fuente de pruebas. */
+    public function cambiar(string $fuente, string $tabla, int $recno, array $valores, array $siCoincide = []): array
+    {
+        // Un 503 (bloqueado) no escribió nada: el reintento es seguro.
+        return $this->http()
+            ->patch("/fuentes/{$fuente}/tablas/{$tabla}/registros/{$recno}", array_filter([
+                'valores' => $valores,
+                'si_coincide' => $siCoincide,
+            ]))
+            ->throw()
+            ->json();
     }
 }
 ```
@@ -489,4 +588,5 @@ el servicio envía la señal de cierre y termina las peticiones en curso.
 
 ## Pendiente
 
-- Escritura (fases 5 y 6 del diseño).
+- Escritura por SQL (`INSERT`/`UPDATE`): la conexión PostgreSQL sigue siendo
+  de solo lectura.

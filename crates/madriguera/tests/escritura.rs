@@ -10,7 +10,7 @@ use chrono::{Datelike, NaiveDate};
 use comun::cdx::{ConstructorCdx, TagDef};
 use comun::{ConstructorDbf, ConstructorFpt};
 use madriguera::dbf::{TABLA_CDX, TABLA_DBC, TABLA_MEMO};
-use madriguera::{Configuracion, Ejecucion, Error, Escritor, Tabla, Valor};
+use madriguera::{Auditoria, Configuracion, Ejecucion, Error, Escritor, Tabla, TratoNulo, Valor};
 use rust_decimal::Decimal;
 
 const CONFIG: &str = r#"
@@ -1401,4 +1401,149 @@ fn indice_reconstruido_por_otro_no_se_toca() {
     assert!(matches!(r, Err(Error::IndiceInvalido { .. })), "{r:?}");
     assert_eq!(std::fs::read(&ruta).unwrap(), antes);
     assert_eq!(std::fs::read(&cdx).unwrap(), b);
+}
+
+#[test]
+fn adaptar_valores_sueltos() {
+    let e = Entorno::nuevo();
+    tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    ConstructorDbf::vfp()
+        .campo_flags("FECHA", b'D', 8, 0, 0x02)
+        .campo("CUANDO", b'T', 8, 0)
+        .campo("MONTO", b'Y', 8, 4)
+        .campo_flags("_NullFlags", b'0', 1, 0, 0x05)
+        .registro(b' ', &[b"20260101", &[0; 8], &[0; 8], &[0]])
+        .escribir(&e.carpeta(), "tipos.dbf");
+    let w = e.abrir("docs");
+    let a = |c: &str, v: Valor| w.adaptar(c, v, TratoNulo::OBlanco);
+    assert_eq!(a("importe", texto(" 12.5 ")).unwrap(), numero("12.5"));
+    assert_eq!(a("IMPORTE", Valor::Doble(0.1)).unwrap(), numero("0.1"));
+    assert_eq!(a("IMPORTE", texto("")).unwrap(), Valor::Vacio);
+    assert_eq!(
+        a("FECHA", texto("2026-03-04")).unwrap(),
+        Valor::Fecha(NaiveDate::from_ymd_opt(2026, 3, 4).unwrap())
+    );
+    let medianoche = NaiveDate::from_ymd_opt(2026, 3, 4)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    assert_eq!(
+        a("FECHA", Valor::FechaHora(medianoche)).unwrap(),
+        Valor::Fecha(medianoche.date())
+    );
+    assert_eq!(a("PAGADO", texto("t")).unwrap(), Valor::Logico(true));
+    // Un texto en un campo de caracteres se queda tal cual.
+    assert_eq!(a("NOMBRE", texto("12")).unwrap(), texto("12"));
+    // NULL en un campo que no lo admite: en blanco, o NULL si es estricto.
+    assert_eq!(a("FECHA", Valor::Nulo).unwrap(), Valor::Vacio);
+    assert_eq!(
+        w.adaptar("FECHA", Valor::Nulo, TratoNulo::Estricto)
+            .unwrap(),
+        Valor::Nulo
+    );
+    assert!(matches!(
+        a("IMPORTE", texto("doce")),
+        Err(Error::ValorNoValido { .. })
+    ));
+    assert!(matches!(
+        a("FECHA", texto("04/03/2026")),
+        Err(Error::ValorNoValido { .. })
+    ));
+    assert!(matches!(
+        a("NOEXISTE", texto("x")),
+        Err(Error::BusquedaInvalida(_))
+    ));
+
+    let w = e.abrir("tipos");
+    let a = |c: &str, v: Valor| w.adaptar(c, v, TratoNulo::OBlanco);
+    // Este FECHA sí admite NULL.
+    assert_eq!(a("FECHA", Valor::Nulo).unwrap(), Valor::Nulo);
+    assert_eq!(
+        a("CUANDO", texto("2026-03-04T10:20:30")).unwrap(),
+        Valor::FechaHora(medianoche.date().and_hms_opt(10, 20, 30).unwrap())
+    );
+    assert_eq!(
+        a("CUANDO", texto("2026-03-04")).unwrap(),
+        Valor::Fecha(medianoche.date())
+    );
+    assert_eq!(a("MONTO", Valor::Doble(1.25)).unwrap(), numero("1.25"));
+}
+
+#[test]
+fn coincide_antes_de_escribir() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let mut w = e.abrir("docs");
+    // Mismos bytes que escribiría VFP: el relleno y la escala no importan.
+    let r = w
+        .coincide(
+            2,
+            &[
+                ("NOMBRE", texto("ANA")),
+                ("importe", numero("10")),
+                ("PAGADO", Valor::Logico(false)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(r.numero, 2);
+    w.cambiar(2, &[("NOMBRE", texto("EVA"))], Some(&r), Ejecucion::Aplicar)
+        .unwrap();
+
+    let err = w.coincide(2, &[("NOMBRE", texto("ANA"))]).unwrap_err();
+    match err {
+        Error::RegistroCambio { numero, motivo, .. } => {
+            assert_eq!(numero, 2);
+            assert!(motivo.contains("NOMBRE"), "{motivo}");
+        }
+        otro => panic!("{otro:?}"),
+    }
+    // NULL solo coincide con NULL.
+    assert!(matches!(
+        w.coincide(2, &[("FECHA", Valor::Nulo)]),
+        Err(Error::RegistroCambio { .. })
+    ));
+    assert!(matches!(
+        w.coincide(2, &[("NOEXISTE", texto("x"))]),
+        Err(Error::BusquedaInvalida(_))
+    ));
+    assert!(matches!(
+        w.coincide(99, &[("NOMBRE", texto("x"))]),
+        Err(Error::RegistroFueraDeRango { .. })
+    ));
+    let r = Tabla::abrir(&ruta).unwrap().registro(2).unwrap();
+    assert_eq!(r.valor("NOMBRE"), Some(&texto("EVA")));
+}
+
+#[test]
+fn auditoria_una_linea_por_escritura() {
+    let e = Entorno::nuevo();
+    tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let mut w = e.abrir("docs");
+    let c = w
+        .cambiar(1, &[("NOMBRE", texto("LUIS"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    let informe = c.informe("prueba.docs", "cambiar", true);
+    assert_eq!(informe["cambios"]["NOMBRE"]["antes"], "ANA");
+    assert_eq!(informe["cambios"]["NOMBRE"]["despues"], "LUIS");
+    assert_eq!(informe["borrado"]["despues"], false);
+    let alta = w
+        .agregar(&[("NUM_DOC", texto("D00006"))], Ejecucion::Simular)
+        .unwrap();
+    let informe_alta = alta.informe("prueba.docs", false);
+    assert_eq!(informe_alta["recno"], 6);
+    assert_eq!(informe_alta["valores"]["NUM_DOC"], "D00006");
+
+    let ruta = e.dir.path().join("auditoria.jsonl");
+    let a = Auditoria::nueva(&ruta);
+    a.anotar(&informe, Some("laravel")).unwrap();
+    a.anotar(&informe_alta, None).unwrap();
+    let texto = std::fs::read_to_string(&ruta).unwrap();
+    let lineas: Vec<serde_json::Value> = texto
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lineas.len(), 2);
+    assert_eq!(lineas[0]["cliente"], "laravel");
+    assert!(lineas[0]["fecha"].is_string());
+    assert!(lineas[1].get("cliente").is_none());
 }

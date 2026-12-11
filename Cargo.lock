@@ -2606,6 +2606,7 @@ dependencies = [
  "madriguera",
  "pyo3",
  "rust_decimal",
+ "serde_json",
 ]
 
 [[package]]

@@ -56,6 +56,13 @@ impl From<Error> for ErrorApi {
                 (StatusCode::INTERNAL_SERVER_ERROR, "datos_invalidos")
             }
             Error::Configuracion(_) => (StatusCode::NOT_FOUND, "no_encontrado"),
+            Error::Bloqueado { .. } => (StatusCode::SERVICE_UNAVAILABLE, "bloqueado"),
+            Error::RegistroCambio { .. } => (StatusCode::CONFLICT, "registro_cambio"),
+            Error::EscrituraNoPermitida { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "escritura_no_permitida")
+            }
+            Error::ValorNoValido { .. } => (StatusCode::BAD_REQUEST, "valor_no_valido"),
+            Error::Auditoria { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "auditoria"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "interno"),
         };
         Self::nuevo(estado, codigo, m)
