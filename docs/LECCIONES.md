@@ -598,15 +598,25 @@ compuesto `num+STR(lin,3)`), con el código RI que genera Madriguera.
   busca los hijos vivos con la clave vieja (por un tag que sea el campo o
   empiece por `campo+`, o recorriendo la tabla), prepara en memoria el
   registro, los hijos y todos los CDX, toma a la vez los bloqueos de todo,
-  comprueba que nada cambió y escribe las hijas y después el padre. Se
+  comprueba que nada cambió y escribe en el orden de VFP. Se
   rechaza si una hija no admite cambios o tiene su propio trigger de update
   sobre ese campo, si la clave es NULL o si los campos no son de texto de
   la misma longitud. El informe lista los hijos en `cascada`.
 - **Real** (copia de pruebas): `sc0011.NUM_DOC` → `sc0012` (1 hijo) y
   `sc0015.NUM_BOL` → `sc0016` (13 hijos, tag compuesto), cambiados y
   devueltos a su valor; los índices validan.
-- **Pendiente:** el orden de escrituras no se midió con Process Monitor
-  (falta la traza); Madriguera usa el de la baja en cascada (lección 26).
+- **Orden** (Process Monitor, copia `c`, P3 → P8): VFP bloquea el
+  registro del padre y el CDX del padre, y luego, hija por hija, los
+  registros de los hijos y el CDX de la hija. Lo retiene todo hasta el
+  final de la transacción, y entonces escribe sin `fsync`: los registros de
+  `h1` y `h2`, el contador del CDX del padre (aún sin páginas), el
+  contador y las páginas de los CDX de `h1` y `h2`, y suelta los bloqueos
+  de las hijas y el del CDX del padre. Solo después escribe el registro del
+  padre, vuelve a bloquear su CDX, escribe sus páginas y su contador (el
+  segundo incremento), y suelta el CDX y el registro.
+- **Aplicado al orden:** Madriguera toma todos los bloqueos de una vez
+  (mismo efecto: nadie ve un estado intermedio) y escribe en el orden de
+  VFP: registros de las hijas, sus CDX, el registro del padre y su CDX.
 
 ## Operación
 

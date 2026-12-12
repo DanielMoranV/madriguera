@@ -1194,16 +1194,23 @@ impl Escritor {
         }
 
         let hoy = Local::now().date_naive();
-        for (hc, ed) in hijas.iter().zip(editores) {
+        // El orden de VFP al cerrar la transacción del trigger (lección 29):
+        // los registros de todas las hijas, luego sus índices y, al final,
+        // el registro del padre y su índice.
+        for hc in &hijas {
             for x in &hc.hijos {
                 hc.h.archivo
                     .escribir_en(hc.h.tabla.offset(x.numero), &x.nuevo)?;
             }
             if !hc.hijos.is_empty() {
                 hc.h.archivo.sincronizar()?;
-                if let Some(ed) = ed {
-                    ed.escribir()?;
-                }
+            }
+        }
+        for (hc, ed) in hijas.iter().zip(editores) {
+            if let Some(ed) = ed {
+                ed.escribir()?;
+            }
+            if !hc.hijos.is_empty() {
                 hc.h.actualizar_fecha(hoy)?;
             }
         }
