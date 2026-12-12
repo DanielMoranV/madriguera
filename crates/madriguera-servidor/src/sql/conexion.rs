@@ -1,5 +1,6 @@
 //! Conexiones PostgreSQL: autenticación con los tokens de los clientes,
-//! una sesión de DataFusion por cliente y solo sentencias de lectura.
+//! una sesión de DataFusion por cliente, consultas y, para quien tenga
+//! permiso, escritura (`escritura.rs`).
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -39,6 +40,7 @@ use datafusion_postgres::pgwire::messages::{PgWireBackendMessage, PgWireFrontend
 use datafusion_postgres::{DfSessionService, Parser, QueryHook};
 use futures::{Sink, SinkExt};
 
+use super::escritura::{formato_a_texto, Escritura, FORMATO};
 use super::proveedor::EsquemaFuente;
 use crate::bitacora;
 use crate::config::Cliente;
@@ -316,13 +318,20 @@ fn to_regtype() -> ScalarUDF {
     )
 }
 
-fn servicio(ctx: SessionContext) -> DfSessionService {
-    let ganchos: Vec<Arc<dyn QueryHook>> = vec![
-        Arc::new(SoloLectura),
+/// Servicio de una sesión. Con `escritura`, el gancho que escribe va
+/// primero: ve `INSERT`/`UPDATE`/`DELETE` antes que `SoloLectura` y
+/// `ROLLBACK` antes que el gancho de transacciones.
+fn servicio(ctx: SessionContext, escritura: Option<Escritura>) -> DfSessionService {
+    let mut ganchos: Vec<Arc<dyn QueryHook>> = Vec::new();
+    if let Some(e) = escritura {
+        ganchos.push(Arc::new(e));
+    }
+    ganchos.extend([
+        Arc::new(SoloLectura) as Arc<dyn QueryHook>,
         Arc::new(CursorStatementHook),
         Arc::new(SetShowHook),
         Arc::new(TransactionStatementHook),
-    ];
+    ]);
     DfSessionService::new_with_hooks(Arc::new(ctx), ganchos)
 }
 
@@ -361,9 +370,11 @@ impl Consultas {
                 .cloned()
                 .ok_or_else(|| error_usuario("28000", "cliente desconocido"))?
         };
-        let ctx = sesion(&self.estado, Arc::new(cliente))
+        let cliente = Arc::new(cliente);
+        let ctx = sesion(&self.estado, Arc::clone(&cliente))
             .map_err(|e| error_usuario("XX000", format!("no se pudo crear la sesión: {e}")))?;
-        let s = Arc::new(servicio(ctx));
+        let escritura = Escritura::nueva(Arc::clone(&self.estado), cliente);
+        let s = Arc::new(servicio(ctx, Some(escritura)));
         sesiones.insert(nombre, Arc::clone(&s));
         Ok(s)
     }
@@ -407,6 +418,11 @@ impl ExtendedQueryHandler for Consultas {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let s = self.de(client)?;
+        // Para un `RETURNING`: los ganchos no reciben el formato del portal.
+        client.metadata_mut().insert(
+            FORMATO.into(),
+            formato_a_texto(&portal.result_column_format),
+        );
         ExtendedQueryHandler::do_query(s.as_ref(), client, portal, max_rows).await
     }
 }
@@ -466,7 +482,7 @@ impl Manejadores {
             sesiones: Mutex::new(HashMap::new()),
             analizador: Arc::new(Analizador {
                 consultas: debil.clone(),
-                neutro: servicio(SessionContext::new()).query_parser(),
+                neutro: servicio(SessionContext::new(), None).query_parser(),
             }),
         });
         Self {

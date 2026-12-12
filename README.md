@@ -9,7 +9,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 
 ## Estado
 
-**Fase 9: relaciones del DBC, del código RI y declaradas (también entre sistemas), navegables desde la CLI, Python y el servidor. Fase 7: la escritura (con los mismos bloqueos que VFP 9, probada con VFP escribiendo a la vez) también desde Python y desde el servidor HTTP, por cliente y con auditoría. En Linux, la carpeta de red tiene que estar montada con `cache=none`.**
+**Fase 10: escritura por SQL (`INSERT`, `UPDATE`, `DELETE` por el protocolo PostgreSQL, con los mismos permisos y auditoría que la API). Fase 9: relaciones del DBC, del código RI y declaradas (también entre sistemas), navegables desde la CLI, Python y el servidor. Fase 7: la escritura (con los mismos bloqueos que VFP 9, probada con VFP escribiendo a la vez) también desde Python y desde el servidor HTTP, por cliente y con auditoría. En Linux, la carpeta de red tiene que estar montada con `cache=none`.**
 
 | | |
 |---|---|
@@ -22,8 +22,8 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice`, `relaciones`, `hijos`, `padre`, `validar-relaciones` |
 | Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas; escritura con `abrir_escritura` |
 | Servidor | `madriguera-servidor`: API JSON con tokens, escritura por cliente en fuentes de pruebas, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
-| SQL | protocolo PostgreSQL (DataFusion) en el servidor: psql, DBeaver, Laravel `pgsql`, pandas; filtros por índice |
-| Escritura (fases 5a a 7) | solo en fuentes de pruebas, con los bloqueos de VFP: altas, cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; auditoría; desde la CLI (simula por omisión), Python y HTTP — ver [docs/DISENO.md](docs/DISENO.md) |
+| SQL | protocolo PostgreSQL (DataFusion) en el servidor: psql, DBeaver, Laravel `pgsql`, pandas; filtros por índice; `INSERT`/`UPDATE`/`DELETE` en fuentes de pruebas |
+| Escritura (fases 5a a 7) | solo en fuentes de pruebas, con los bloqueos de VFP: altas, cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; auditoría; desde la CLI (simula por omisión), Python, HTTP y SQL — ver [docs/DISENO.md](docs/DISENO.md) |
 | DBC | lectura de triggers y reglas para proteger la escritura; integridad referencial en cascada del asistente de VFP al borrar; nombres largos pendientes |
 | Relaciones | del DBC, del código RI y declaradas en la configuración (también entre sistemas): `relaciones`, `hijos`, `padre`, `validar-relaciones`; en Python y en el servidor |
 

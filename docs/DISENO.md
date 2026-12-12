@@ -141,6 +141,7 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      con DataFusion (SQL de solo lectura; filtros resueltos con el CDX), búsquedas simples y múltiples,
      paginación, caché de tablas con cierre por inactividad y límite de
      consultas concurrentes. Ver [SERVIDOR.md](SERVIDOR.md).
+   - *Hecho en la fase 10:* escritura por SQL (ver abajo).
    - *Pendiente:* validar el protocolo PostgreSQL con DBeaver y Power BI.
 5. **Escritura en carpeta de pruebas, sin concurrencia.** Por etapas, de menor a
    mayor riesgo; cada una validada contra VFP 9 real.
@@ -241,6 +242,17 @@ permisos por fuente; TLS recomendado si viajan datos personales.
    `hijos`, `padre`, `validar_relaciones`) y el servidor (`…/relaciones`,
    `…/registros/{n}/hijos` y `/padre`, solo con acceso a los dos extremos y
    sin claves ocultas).
+10. **Escritura por SQL** — *hecha*. `INSERT`, `UPDATE` y `DELETE` por el
+    protocolo PostgreSQL (`sql/escritura.rs`), con los permisos, campos
+    ocultos y auditoría de la API HTTP. Cada sentencia se convierte en un
+    `SELECT` que resuelve DataFusion (filas afectadas con el índice o por
+    `_recno`, que ahora se lee directamente, y valores nuevos calculados),
+    y se aplica fila a fila con el `Escritor`: primero todas simuladas,
+    después escritas; un fallo a mitad dice qué quedó escrito. `RETURNING`,
+    etiquetas de filas afectadas y sentencias preparadas, como necesitan
+    Laravel y psycopg. Sin transacciones en un DBF: lo escrito dentro de
+    `BEGIN` queda escrito, y un `ROLLBACK` que tendría que deshacerlo da
+    error `25P02` en lugar de fingir.
 
 ## Pruebas
 

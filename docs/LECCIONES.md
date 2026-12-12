@@ -550,6 +550,30 @@ Medido en los DBC de Sisclin y Sislab.
   `[[relacion]]` de la configuración, y navega con la semántica de `SEEK`.
   `validar-relaciones` cuenta los hijos sin padre.
 
+### 28. Escribir por SQL sobre un DBF: lo que el protocolo no da hecho
+
+Medido al implementar la escritura por SQL (fase 10) sobre
+datafusion-postgres 0.19 y DataFusion 55.
+
+- **Sin transacciones:** un DBF no puede deshacer. Fingir un `ROLLBACK`
+  dejaría a la aplicación creyendo que no escribió nada. Madriguera lo
+  rechaza (`25P02`) si en la transacción ya se escribió algo.
+- **El gancho de transacciones da por cerrada la transacción con
+  `ROLLBACK TO SAVEPOINT`:** hay que contestarlo antes, sin terminarla.
+  Sin eso, lo escrito después de un punto de guardado no constaba como
+  escrito en la transacción.
+- **Los ganchos no reciben el formato de resultado del portal:** un
+  `RETURNING` en binario (tokio-postgres pide binario) se codificaría mal.
+  El manejador de consultas lo deja en los metadatos de la conexión antes
+  de delegar.
+- **Etiquetas de filas afectadas:** datafusion-postgres solo las da para
+  `INSERT`; `UPDATE` y `DELETE` se contestan con `UPDATE n` / `DELETE n`
+  propios, que Laravel necesita para saber si un `save()` tocó algo.
+- **`_recno` en el `WHERE`:** sin leerlo directamente, cada `UPDATE … WHERE
+  _recno = ?` de Eloquent recorría la tabla entera.
+- **Aplicado:** `sql/escritura.rs` (gancho propio delante de los demás) y
+  el plan `_recno` de `sql/proveedor.rs`.
+
 ## Operación
 
 ### 21. Pruebas y producción, separadas por configuración

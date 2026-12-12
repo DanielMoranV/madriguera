@@ -1,10 +1,12 @@
-//! Protocolo PostgreSQL: consultas SQL de solo lectura sobre las fuentes,
+//! Protocolo PostgreSQL: consultas SQL sobre las fuentes y escritura en las
+//! de pruebas (`INSERT`, `UPDATE`, `DELETE`),
 //! con DataFusion, desde psql, DBeaver, Power BI, Laravel (`pgsql`)…
 //!
 //! Usuario: el nombre del cliente; contraseña: su token. Mismos permisos
 //! por fuente y campos ocultos que la API HTTP.
 
 mod conexion;
+mod escritura;
 mod proveedor;
 
 use std::net::SocketAddr;

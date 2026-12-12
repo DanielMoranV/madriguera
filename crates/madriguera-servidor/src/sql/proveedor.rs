@@ -6,7 +6,8 @@
 //! devuelven y los campos ocultos al cliente no existen.
 //!
 //! Los filtros `=`, `IN`, `<`, `<=`, `>`, `>=`, `BETWEEN` y `LIKE 'abc%'`
-//! sobre un campo con un tag utilizable se resuelven por el índice. Se
+//! sobre un campo con un tag utilizable se resuelven por el índice, y
+//! `_recno = n` o `_recno IN (…)` leen solo esos registros. Se
 //! declaran inexactos: DataFusion los vuelve a aplicar sobre lo leído, así
 //! que el resultado es el mismo con o sin índice.
 
@@ -191,8 +192,23 @@ impl TablaSql {
         })
     }
 
-    /// Campo original para un nombre de columna SQL.
-    fn campo(&self, columna: &str) -> Option<&str> {
+    /// Fuente de la tabla.
+    pub(crate) fn fuente(&self) -> &str {
+        &self.fuente
+    }
+
+    /// Campos visibles, con su nombre original, en orden.
+    pub(crate) fn campos(&self) -> &[String] {
+        &self.campos
+    }
+
+    /// Nombre de la tabla en la fuente.
+    pub(crate) fn nombre(&self) -> &str {
+        &self.nombre
+    }
+
+    /// Campo original para un nombre de columna SQL (solo los visibles).
+    pub(crate) fn campo(&self, columna: &str) -> Option<&str> {
         self.campos
             .iter()
             .find(|c| c.eq_ignore_ascii_case(columna))
@@ -344,10 +360,34 @@ fn valor(tipo: Tipo, v: &ScalarValue) -> Option<Valor> {
     valor_desde_texto(tipo, &texto).ok()
 }
 
-/// Qué leer: toda la tabla o lo que devuelve el índice.
+/// `_recno = n` o `_recno IN (…)`: los números de registro pedidos.
+fn recnos(filtros: &[Expr]) -> Option<Vec<u32>> {
+    filtros.iter().find_map(|f| match analizar(f)? {
+        (col, conds) if col.eq_ignore_ascii_case("_recno") => match conds.as_slice() {
+            [Condicion::Igual(vs)] => vs
+                .iter()
+                .map(|v| match v {
+                    ScalarValue::Int64(Some(n)) => u32::try_from(*n).ok(),
+                    ScalarValue::Int32(Some(n)) => u32::try_from(*n).ok(),
+                    ScalarValue::UInt32(Some(n)) => Some(*n),
+                    ScalarValue::UInt64(Some(n)) => u32::try_from(*n).ok(),
+                    _ => None,
+                })
+                // Un número que no cabe no es de ningún registro.
+                .map(|n| Some(n.unwrap_or(0)))
+                .collect(),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Qué leer: toda la tabla, unos números de registro o lo que devuelve el
+/// índice.
 #[derive(Debug, Clone)]
 enum Plan {
     Todo,
+    Recnos(Vec<u32>),
     Indice {
         campo: String,
         criterios: Vec<Criterio>,
@@ -358,6 +398,9 @@ impl TablaSql {
     /// Elige la columna indexada con las condiciones más selectivas:
     /// igualdades, después rangos, después prefijos.
     fn planificar(&self, t: &Tabla, filtros: &[Expr]) -> Plan {
+        if let Some(r) = recnos(filtros) {
+            return Plan::Recnos(r);
+        }
         let mut por_columna: BTreeMap<String, Vec<Condicion>> = BTreeMap::new();
         for f in filtros {
             if let Some((col, conds)) = analizar(f) {
@@ -446,6 +489,9 @@ impl TableProvider for TablaSql {
                 Some((col, _)) if self.con_tag.contains(&col.to_lowercase()) => {
                     TableProviderFilterPushDown::Inexact
                 }
+                Some(_) if recnos(&[(*f).clone()]).is_some() => {
+                    TableProviderFilterPushDown::Inexact
+                }
                 _ => TableProviderFilterPushDown::Unsupported,
             })
             .collect())
@@ -519,6 +565,18 @@ impl PartitionStream for Particion {
                 }
                 let lotes = match tabla_sql.planificar(&t, &filtros) {
                     Plan::Todo => Lotes::secuencial(Arc::clone(&t), op, 1, None, true),
+                    Plan::Recnos(mut numeros) => {
+                        numeros.retain(|&n| n >= 1 && n <= t.len());
+                        numeros.sort_unstable();
+                        numeros.dedup();
+                        let registros: Vec<_> = t
+                            .registros(&numeros)
+                            .map_err(externo)?
+                            .into_iter()
+                            .filter(|r| !r.borrado)
+                            .collect();
+                        Lotes::de_registros(Arc::clone(&t), op, Arc::new(registros))
+                    }
                     Plan::Indice { campo, criterios } => {
                         let mut registros = Vec::new();
                         for c in &criterios {

@@ -117,6 +117,17 @@ async fn consultas_y_borrados() {
     )
     .await;
     assert_eq!(r, [4, 8, 12, 16, 20, 24, 28, 32, 36, 40]);
+    // Por número de registro: el 7 está borrado, el 99 no existe.
+    let r = recnos(
+        &ctx,
+        "select _recno from clinica.docs where _recno in (5, 7, 99) order by 1",
+    )
+    .await;
+    assert_eq!(r, [5]);
+    assert_eq!(
+        recnos(&ctx, "select _recno from clinica.docs where _recno = 40").await,
+        [40]
+    );
     let lotes = ctx
         .sql("select sum(importe), count(*) from clinica.docs where importe between 10 and 20")
         .await
@@ -248,7 +259,6 @@ async fn protocolo_postgres() {
     for prohibida in [
         "copy (select 1) to '/tmp/madriguera_prueba.csv'",
         "create table t as select 1",
-        "insert into clinica.docs (num_doc) values ('x')",
         "drop schema clinica",
         "set datafusion.execution.batch_size = 1",
     ] {
@@ -259,6 +269,15 @@ async fn protocolo_postgres() {
             "{prohibida}: {e:?}"
         );
     }
+    // Sin permiso de escritura (las pruebas de escritura, en sql_escritura.rs).
+    let e = c
+        .simple_query("insert into clinica.docs (num_doc) values ('x')")
+        .await
+        .unwrap_err();
+    assert!(
+        e.as_db_error().is_some_and(|d| d.code().code() == "42501"),
+        "{e:?}"
+    );
     assert!(!std::path::Path::new("/tmp/madriguera_prueba.csv").exists());
     tarea.abort();
 }

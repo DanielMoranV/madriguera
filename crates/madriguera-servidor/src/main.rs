@@ -1,4 +1,4 @@
-//! `madriguera-servidor`: API HTTP/JSON de solo lectura para la red local.
+//! `madriguera-servidor`: API HTTP/JSON y protocolo PostgreSQL para la red local.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use madriguera_servidor::{app, bitacora, cerrar_inactivas_periodicamente, Estado
 #[cfg(windows)]
 mod servicio;
 
-/// Servidor HTTP/JSON de Madriguera (solo lectura).
+/// Servidor HTTP/JSON y PostgreSQL de Madriguera (escritura solo en fuentes de pruebas).
 ///
 /// Usa el mismo archivo de configuración que la línea de comandos: las
 /// fuentes en [fuentes.*] y el servidor en [servidor].

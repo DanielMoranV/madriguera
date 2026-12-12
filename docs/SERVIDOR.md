@@ -493,8 +493,12 @@ LIMIT 20;
   con o sin índice: DataFusion vuelve a aplicar la condición sobre lo leído.
   Sobre una expresión (`trim(num_doc) = …`, `upper(nombre) = …`) se recorre
   la tabla.
-- **Solo lectura**: se rechaza todo lo que no sea una consulta (`INSERT`,
-  `COPY`, `CREATE`…), con el código `25006`.
+- **`_recno = n`** o **`_recno IN (…)`** leen solo esos registros, sin
+  recorrer la tabla.
+- **Escritura**: `INSERT`, `UPDATE` y `DELETE` en las fuentes de pruebas
+  para los clientes que las tienen en `escribir` (ver abajo). Todo lo demás
+  que no sea una consulta (`COPY`, `CREATE`, `TRUNCATE`…) se rechaza con el
+  código `25006`.
 - Mismos permisos que la API: cada cliente ve solo sus fuentes, y los campos
   ocultos no existen para él. Cada tabla leída cuenta para
   `max_concurrentes`.
@@ -532,8 +536,7 @@ $filas = DB::connection('madriguera')
     ->get();
 ```
 
-No usar `Schema`, migraciones ni modelos que escriban: la conexión es de
-solo lectura.
+No usar `Schema` ni migraciones. Para escribir, ver la sección siguiente.
 
 **pandas:**
 
@@ -548,6 +551,74 @@ consultas preparadas), psycopg y pandas con SQLAlchemy. Las herramientas que
 leen el catálogo ven fuentes, tablas y columnas mediante una emulación parcial
 de `pg_catalog`; DBeaver y Power BI aún no se han probado, y algunas vistas de
 administración (`pg_stat_*`) no existen.
+
+### Escritura por SQL
+
+Un cliente con la fuente en `escribir` (solo fuentes con `modo = "escritura"`)
+puede usar `INSERT`, `UPDATE` y `DELETE` sobre sus tablas. Se escribe con el
+mismo motor que la API HTTP: bloqueos de VFP 9, índices CDX mantenidos,
+integridad referencial del DBC (un `DELETE` da de baja en cascada los
+hijos), campos ocultos que no existen y una línea de auditoría por registro
+con el cliente y la sentencia (`"sql"`).
+
+```sql
+INSERT INTO pruebas.sc0011 (num_doc, fec_doc, nom_pac) VALUES ('0000300001', '2026-12-01', 'PRUEBA') RETURNING _recno;
+UPDATE pruebas.sc0011 SET obs_doc = upper(obs_doc) WHERE num_doc = '0000300001';
+DELETE FROM pruebas.sc0011 WHERE _recno = 412345;
+```
+
+- Las filas que cambian se buscan como en una consulta (con el índice o por
+  `_recno` si se puede). Las expresiones (`importe = importe * 1.18`) las
+  calcula DataFusion y el valor se adapta al tipo del campo como en la API.
+- **Sin transacciones**: primero se comprueban todas las filas de la
+  sentencia (si una no se puede escribir, no se escribe ninguna) y después
+  se escriben una a una. Si una escritura falla a mitad (un bloqueo de VFP
+  que no se suelta), el error dice qué registros quedaron escritos.
+- Como mucho `max_registros` filas por sentencia (código `54000`).
+- `RETURNING` devuelve los registros como quedaron (en un `DELETE`, como
+  estaban). Las respuestas llevan la etiqueta de PostgreSQL (`INSERT 0 n`,
+  `UPDATE n`, `DELETE n`); un `UPDATE` cuenta las filas que cumplen el
+  `WHERE` aunque no cambien.
+- **`BEGIN … COMMIT`** funciona, pero lo escrito queda escrito al momento.
+  Un `ROLLBACK` (o `ROLLBACK TO SAVEPOINT`) que tendría que deshacer algo
+  da error `25P02` con cuántas filas quedaron escritas, y la transacción
+  queda abortada: otro `ROLLBACK` la cierra. Sin escrituras, `ROLLBACK`
+  funciona como siempre.
+- Se rechazan `UPDATE … FROM`, `DELETE … USING`, `ON CONFLICT`, escribir
+  `_recno`, `TRUNCATE` y `MERGE`. Un `UPDATE` o `DELETE` sin `WHERE` se
+  admite dentro del límite de filas.
+
+| SQLSTATE | |
+|---|---|
+| `42501` | El cliente no puede escribir en esa fuente. |
+| `42703` | La columna no existe (o está oculta para el cliente). |
+| `22023` | Un valor no vale para el campo (la fila se dice en el mensaje). |
+| `0A000` | Sentencia no admitida, o la tabla no se puede escribir (triggers, tags que el motor no mantiene…). |
+| `55P03` | Bloqueado por VFP más allá de la espera, o la tabla cambió. |
+| `54000` | Más filas que `max_registros`. |
+| `25P02` | `ROLLBACK` de algo ya escrito. |
+
+**Laravel** (Eloquent): un modelo sobre una tabla de una fuente de pruebas,
+con `_recno` como clave:
+
+```php
+class Atencion extends Model
+{
+    protected $connection = 'madriguera';
+    protected $table = 'pruebas.sc0011';
+    protected $primaryKey = '_recno';
+    public $timestamps = false;
+}
+
+$a = Atencion::where('num_doc', '0000300001')->first();
+$a->obs_doc = 'REVISADO';
+$a->save();   // UPDATE … WHERE _recno = ?
+```
+
+`create()` usa `INSERT … RETURNING _recno` y recibe el número de registro.
+No usar `DB::transaction` contando con que un fallo deshaga lo escrito.
+Probado con el protocolo (sentencias simples y preparadas, como PDO); falta
+probarlo con una aplicación Laravel real.
 
 El protocolo PostgreSQL hace el binario mucho más grande (unos 150 MB) y la
 compilación mucho más lenta. Para un servidor solo HTTP:
@@ -618,5 +689,5 @@ el servicio envía la señal de cierre y termina las peticiones en curso.
 
 ## Pendiente
 
-- Escritura por SQL (`INSERT`/`UPDATE`): la conexión PostgreSQL sigue siendo
-  de solo lectura.
+- Probar la escritura por SQL con Laravel (Eloquent), DBeaver y Power BI
+  reales; las pruebas usan el protocolo con sentencias simples y preparadas.
