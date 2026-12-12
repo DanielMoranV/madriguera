@@ -35,18 +35,35 @@ impl TagIndice {
         &self.tag.nombre
     }
 
-    /// Por qué no se puede usar para buscar, o `Ok` si se puede.
+    /// Por qué no se puede usar para buscar ni pidiéndolo por su nombre, o
+    /// `Ok` si se puede.
     pub fn utilizable(&self) -> Result<(), String> {
         if let Err(e) = &self.expresion {
             return Err(e.clone());
         }
+        if let Some(Err(e)) = &self.filtro {
+            return Err(format!("filtro FOR no soportado: {e}"));
+        }
+        Ok(())
+    }
+
+    /// Por qué no contiene todos los registros (filtro `FOR`, `UNIQUE`), o
+    /// `Ok`. Un tag así solo se usa pidiéndolo por su nombre: da los
+    /// registros que VFP recorrería con `SET ORDER TO` ese tag.
+    pub fn completo(&self) -> Result<(), String> {
         if self.tag.tiene_filtro() {
             return Err("tiene filtro FOR: no contiene todos los registros".into());
         }
         if self.tag.es_unico() {
-            return Err("es UNIQUE: solo guarda la primera aparición de cada clave".into());
+            return Err("es UNIQUE: una entrada por clave, no todos los registros".into());
         }
         Ok(())
+    }
+
+    /// Por qué no se usa para buscar por campo (búsqueda automática, SQL), o
+    /// `Ok` si se usa.
+    pub fn uso_automatico(&self) -> Result<(), String> {
+        self.utilizable().and_then(|()| self.completo())
     }
 }
 
@@ -106,7 +123,7 @@ impl Indice {
         self.tags
             .iter()
             .filter(|t| {
-                t.utilizable().is_ok()
+                t.uso_automatico().is_ok()
                     && t.expresion
                         .as_ref()
                         .ok()
@@ -264,6 +281,9 @@ impl Indice {
             if desordenado {
                 informe.fuera_de_orden += 1;
             }
+            if tag.tag.es_unico() && a == b {
+                informe.claves_repetidas += 1;
+            }
         }
 
         let mut vistos = HashSet::with_capacity(entradas.len());
@@ -361,6 +381,8 @@ pub struct InformeValidacion {
     pub registros_ausentes: u64,
     pub ejemplos_ausentes: Vec<u32>,
     pub ausentes_no_comprobados: Option<String>,
+    /// En un tag `UNIQUE`, entradas con una clave que ya tiene otra.
+    pub claves_repetidas: u64,
 }
 
 impl InformeValidacion {
@@ -372,6 +394,7 @@ impl InformeValidacion {
             && self.fuera_de_tabla == 0
             && self.registros_repetidos == 0
             && self.registros_ausentes == 0
+            && self.claves_repetidas == 0
     }
 
     fn anotar(
@@ -679,10 +702,13 @@ impl Tabla {
             _ if modo == ModoBusqueda::Recorrido => Some("se pidió recorrido completo".to_string()),
             (None, _) => Some("la tabla no tiene índice CDX".to_string()),
             (Some(_), None) => Some("ningún tag utilizable indexa ese campo".to_string()),
-            (Some(_), Some(t)) => t
-                .utilizable()
-                .err()
-                .map(|e| format!("tag {}: {e}", t.nombre())),
+            // Pedido por su nombre, un tag FOR o UNIQUE vale; por campo, no.
+            (Some(_), Some(t)) => match sobre {
+                Sobre::Tag(_) => t.utilizable(),
+                Sobre::Campo(_) => t.uso_automatico(),
+            }
+            .err()
+            .map(|e| format!("tag {}: {e}", t.nombre())),
         };
         if let Some(motivo) = motivo_sin_indice {
             if modo == ModoBusqueda::Indice || modo == ModoBusqueda::Verificar {
@@ -779,6 +805,22 @@ impl Tabla {
                 )))
             }
         };
+        // Recorriendo, un tag FOR se respeta con su filtro; un UNIQUE no se
+        // puede reproducir (VFP no pone otro registro cuando el que tenía la
+        // clave la cambia, lección 30).
+        let filtro = match tag {
+            Some(t) if t.tag.es_unico() && matches!(sobre, Sobre::Tag(_)) => {
+                return Err(Error::BusquedaInvalida(format!(
+                    "el tag {} es UNIQUE: solo se puede leer por el índice ({motivo})",
+                    t.nombre()
+                )))
+            }
+            Some(t) if matches!(sobre, Sobre::Tag(_)) => match &t.filtro {
+                Some(Ok(f)) => Some(f),
+                _ => None,
+            },
+            _ => None,
+        };
         let objetivo = Objetivo {
             expresion,
             longitud,
@@ -798,6 +840,9 @@ impl Tabla {
             };
             // Un registro cuya clave no se puede calcular (dato corrupto) no
             // coincide con nada.
+            if filtro.is_some_and(|f| !f.cumple(&ctx).unwrap_or(false)) {
+                return Ok(Control::Seguir);
+            }
             if let Ok(k) = expresion.clave(&ctx, longitud, nulos) {
                 if limites.contiene(&k) {
                     encontrados.push(self.decodificar(n, bytes)?);

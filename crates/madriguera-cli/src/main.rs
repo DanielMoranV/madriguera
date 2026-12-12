@@ -80,7 +80,8 @@ enum Comando {
         #[arg(allow_negative_numbers = true)]
         valor: String,
         /// CAMPO es el nombre de un tag: se busca sobre su expresión (p. ej.
-        /// UPPER(NOMBRE)).
+        /// UPPER(NOMBRE)). Un tag FOR o UNIQUE solo se usa así, y da sus
+        /// registros, como SET ORDER TO en VFP.
         #[arg(long)]
         tag: bool,
         /// Fin del rango, incluido.
@@ -1187,8 +1188,8 @@ fn listar_indices(t: &Tabla, json: bool) -> Res<()> {
                     "tipo": tag.expresion.as_ref().ok().map(|e| nombre_tipo(e.tipo())),
                     "unico": tag.tag.es_unico(),
                     "descendente": tag.tag.descendente,
-                    "utilizable": tag.utilizable().is_ok(),
-                    "motivo": tag.utilizable().err(),
+                    "utilizable": tag.uso_automatico().is_ok(),
+                    "motivo": tag.uso_automatico().err(),
                 })
             })
             .collect();
@@ -1229,7 +1230,7 @@ fn linea_tag(tag: &TagIndice) -> String {
     if let Some(f) = &tag.tag.filtro {
         expresion.push_str(&format!(" FOR {f}"));
     }
-    let uso = match tag.utilizable() {
+    let uso = match tag.uso_automatico() {
         Ok(()) => "sí".to_string(),
         Err(e) => format!("no: {e}"),
     };
@@ -1308,6 +1309,7 @@ fn imprimir_informe(
         (i.fuera_de_orden, "fuera de orden"),
         (i.fuera_de_tabla, "apuntan a registros fuera de la tabla"),
         (i.registros_repetidos, "registros repetidos en el índice"),
+        (i.claves_repetidas, "claves repetidas en un tag UNIQUE"),
         (i.registros_ausentes, "registros de la tabla sin entrada"),
     ] {
         if n > 0 {

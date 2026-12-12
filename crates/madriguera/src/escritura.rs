@@ -7,9 +7,10 @@
 //! - **altas** (`INSERT`, fase 5c): campos en blanco como VFP, autoincrementales
 //!   y la clave en todos los tags. Ver [`Escritor::agregar`].
 //!
-//! Todo lo demás se rechaza con [`Error::EscrituraNoPermitida`] antes de
-//! escribir: campos de tags `FOR`, `UNIQUE` o descendentes, campos general y
-//! blob, tablas cuyo DBC tiene triggers o reglas que VFP ejecutaría y el motor
+//! Los tags descendentes, `FOR` y `UNIQUE` se mantienen como VFP (fase 12,
+//! `docs/LECCIONES.md`, 30). Todo lo demás se rechaza con
+//! [`Error::EscrituraNoPermitida`] antes de escribir: campos de tags `UNIQUE`
+//! con filtro `FOR`, campos general y blob, tablas cuyo DBC tiene triggers o reglas que VFP ejecutaría y el motor
 //! no. Un cambio de clave se rechaza también si la clave vieja no está en su
 //! tag (el índice no corresponde a los datos) o si un tag candidato quedaría
 //! con claves repetidas.
@@ -190,13 +191,33 @@ struct TagMantenido {
     nulos: bool,
     expresion: Expresion,
     candidato: bool,
+    /// `UNIQUE`: una entrada por clave (lección 30).
+    unico: bool,
+    /// Filtro `FOR`: el registro solo está en el tag si lo cumple.
+    filtro: Option<Expresion>,
 }
 
-/// Cambio de clave en un tag: (tag, clave vieja, clave nueva).
+impl TagMantenido {
+    /// Clave del registro en el tag, o `None` si no cumple el filtro.
+    fn clave(&self, cabecera: &Cabecera, registro: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let ctx = Contexto { cabecera, registro };
+        if let Some(f) = &self.filtro {
+            if !f.cumple(&ctx)? {
+                return Ok(None);
+            }
+        }
+        self.expresion
+            .clave(&ctx, self.tag.longitud_clave, self.nulos)
+            .map(Some)
+    }
+}
+
+/// Cambio de clave en un tag: (tag, clave vieja, clave nueva). `None`: el
+/// registro no está (o no estará) en el tag por su filtro `FOR`.
 struct CambioClave {
     tag: usize,
-    vieja: Vec<u8>,
-    nueva: Vec<u8>,
+    vieja: Option<Vec<u8>>,
+    nueva: Option<Vec<u8>>,
 }
 
 /// Un memo que hay que escribir antes que el registro.
@@ -559,40 +580,11 @@ impl Escritor {
                     let archivo = ArchivoEscritura::abrir(indice.archivo().ruta());
                     let mut mantenidos = Vec::new();
                     for t in indice.tags() {
-                        let filtro_campos = match &t.filtro {
-                            None => Vec::new(),
-                            Some(Err(e)) => {
-                                todo.push(format!(
-                                    "el filtro FOR del tag {} no se entiende ({e})",
-                                    t.nombre()
-                                ));
-                                Vec::new()
-                            }
-                            Some(Ok(f)) => {
-                                if f.texto().to_ascii_uppercase().contains("DELETED") {
-                                    bajas.push(format!(
-                                        "el filtro del tag {} depende de DELETED() ({})",
-                                        t.nombre(),
-                                        f.texto()
-                                    ));
-                                }
-                                f.campos_usados(&cab)
-                                    .into_iter()
-                                    .map(|c| {
-                                        (
-                                            c.to_string(),
-                                            format!(
-                                                "lo usa el filtro del tag {} ({})",
-                                                t.nombre(),
-                                                f.texto()
-                                            ),
-                                        )
-                                    })
-                                    .collect()
-                            }
-                        };
-                        for (campo, m) in filtro_campos {
-                            self.bloquear_campo(&campo, m);
+                        if let Some(Err(e)) = &t.filtro {
+                            todo.push(format!(
+                                "el filtro FOR del tag {} no se entiende ({e})",
+                                t.nombre()
+                            ));
                         }
                         let x = match &t.expresion {
                             Err(e) => {
@@ -612,6 +604,8 @@ impl Escritor {
                                 nulos: t.tag.admite_nulos(),
                                 expresion: x.clone(),
                                 candidato: t.tag.opciones & OPCION_CANDIDATO != 0,
+                                unico: t.tag.es_unico(),
+                                filtro: t.filtro.as_ref().and_then(|f| f.as_ref().ok()).cloned(),
                             }),
                             (motivo, archivo) => {
                                 let motivo = motivo.unwrap_or_else(|| match archivo {
@@ -1339,19 +1333,13 @@ impl Escritor {
         let cabecera = self.tabla.cabecera();
         let mut v = Vec::new();
         for (i, t) in cdx.tags.iter().enumerate() {
-            let clave = |registro| {
-                t.expresion
-                    .clave(
-                        &Contexto { cabecera, registro },
-                        t.tag.longitud_clave,
-                        t.nulos,
-                    )
-                    .map_err(|e| {
-                        self.no_permitida(format!(
-                            "no se pudo calcular la clave del tag {}: {e}",
-                            t.tag.nombre
-                        ))
-                    })
+            let clave = |registro: &[u8]| {
+                t.clave(cabecera, registro).map_err(|e| {
+                    self.no_permitida(format!(
+                        "no se pudo calcular la clave del tag {}: {e}",
+                        t.tag.nombre
+                    ))
+                })
             };
             let (vieja, nueva) = (clave(antes)?, clave(nuevo)?);
             if vieja != nueva {
@@ -1393,6 +1381,10 @@ impl Escritor {
         Ok(Some(ed))
     }
 
+    /// Un tag `FOR` saca o mete la clave según el filtro. Un `UNIQUE`, como
+    /// VFP (lección 30): quita la entrada del registro si la tiene (sin
+    /// poner en su lugar otro registro con la misma clave) y solo mete la
+    /// nueva si ningún registro la tiene ya.
     fn aplicar_claves(
         cdx: &CdxEscribible,
         ed: &mut EditorCdx<'_>,
@@ -1401,9 +1393,9 @@ impl Escritor {
     ) -> Resultado<()> {
         for c in claves {
             let t = &cdx.tags[c.tag];
-            if t.candidato {
+            if let (true, Some(nueva)) = (t.candidato, &c.nueva) {
                 let otros: Vec<u32> = ed
-                    .registros_con_clave(&t.tag, &c.nueva)?
+                    .registros_con_clave(&t.tag, nueva)?
                     .into_iter()
                     .filter(|&r| r != numero)
                     .collect();
@@ -1417,8 +1409,16 @@ impl Escritor {
                     });
                 }
             }
-            ed.borrar(&t.tag, &c.vieja, numero)?;
-            ed.insertar(&t.tag, &c.nueva, numero)?;
+            if let Some(vieja) = &c.vieja {
+                if !t.unico || ed.registros_con_clave(&t.tag, vieja)?.contains(&numero) {
+                    ed.borrar(&t.tag, vieja, numero)?;
+                }
+            }
+            if let Some(nueva) = &c.nueva {
+                if !t.unico || ed.registros_con_clave(&t.tag, nueva)?.is_empty() {
+                    ed.insertar(&t.tag, nueva, numero)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1621,19 +1621,17 @@ impl Escritor {
         let cabecera = self.tabla.cabecera();
         let mut ed = EditorCdx::nuevo(&cdx.archivo)?;
         for t in &cdx.tags {
-            let clave = t
-                .expresion
-                .clave(
-                    &Contexto { cabecera, registro },
-                    t.tag.longitud_clave,
-                    t.nulos,
-                )
-                .map_err(|e| {
-                    self.no_permitida(format!(
-                        "no se pudo calcular la clave del tag {}: {e}",
-                        t.tag.nombre
-                    ))
-                })?;
+            let clave = t.clave(cabecera, registro).map_err(|e| {
+                self.no_permitida(format!(
+                    "no se pudo calcular la clave del tag {}: {e}",
+                    t.tag.nombre
+                ))
+            })?;
+            // Fuera del filtro FOR, o UNIQUE con la clave ya puesta.
+            let Some(clave) = clave else { continue };
+            if t.unico && !ed.registros_con_clave(&t.tag, &clave)?.is_empty() {
+                continue;
+            }
             if t.candidato {
                 if let Some(r) = ed.registros_con_clave(&t.tag, &clave)?.first() {
                     return Err(Error::ValorNoValido {
@@ -1648,6 +1646,16 @@ impl Escritor {
             ed.insertar(&t.tag, &clave, numero)?;
         }
         Ok(ed)
+    }
+
+    /// Un tag mantenido cuyo filtro `FOR` depende de `DELETED()`.
+    fn tag_con_deleted(&self) -> Option<&str> {
+        self.cdx.as_ref()?.tags.iter().find_map(|t| {
+            t.filtro
+                .as_ref()
+                .filter(|f| f.texto().to_ascii_uppercase().contains("DELETED"))
+                .map(|_| t.tag.nombre.as_str())
+        })
     }
 
     /// Baja lógica (`DELETE`). Si ya estaba borrado no escribe nada.
@@ -1689,12 +1697,25 @@ impl Escritor {
                 cascada: Vec::new(),
             });
         }
+        if let Some(t) = self.tag_con_deleted() {
+            return Err(self.no_permitida(format!(
+                "el filtro del tag {t} depende de DELETED(); la baja en cascada con ese tag \
+                 está pendiente"
+            )));
+        }
         let mut hijas = Vec::new();
         for (c, ruta) in &self.cascada_bajas {
             let h = Escritor::abrir(ruta, self.opciones.clone())?;
             if let Some(m) = h.bloqueo_bajas() {
                 return Err(self.no_permitida(format!(
                     "la baja en cascada llega a {}, que no admite bajas: {m}",
+                    c.hija
+                )));
+            }
+            if let Some(t) = h.tag_con_deleted() {
+                return Err(self.no_permitida(format!(
+                    "la baja en cascada llega a {}, cuyo tag {t} depende de DELETED() \
+                     (pendiente)",
                     c.hija
                 )));
             }
@@ -1843,13 +1864,15 @@ impl Escritor {
         if cambia {
             nuevo[0] = bandera;
         }
+        // Solo cambian los tags con DELETED() en el filtro FOR.
+        let claves = self.cambios_de_clave(&antes_crudo, &nuevo)?;
         self.terminar(
             numero,
             antes_crudo,
             antes,
             nuevo,
             Vec::new(),
-            Vec::new(),
+            claves,
             ejecucion,
         )
     }
@@ -2182,13 +2205,11 @@ fn registro_en_blanco(cab: &Cabecera) -> Vec<u8> {
 /// Abre el FPT para escribir, o explica por qué sus memos no se pueden
 /// cambiar.
 /// Por qué el motor no puede mantener un tag, o `None` si puede.
+/// Tags que el motor aún no mantiene. Los descendentes, `FOR` y `UNIQUE`
+/// sí (lección 30); juntos, `FOR` y `UNIQUE` no se han medido.
 fn no_mantenible(t: &TagIndice) -> Option<String> {
-    if t.tag.tiene_filtro() {
-        Some("tiene filtro FOR (pendiente de verificar contra VFP)".into())
-    } else if t.tag.es_unico() {
-        Some("es UNIQUE (pendiente de verificar contra VFP)".into())
-    } else if t.tag.descendente {
-        Some("es descendente (pendiente de verificar contra VFP)".into())
+    if t.tag.tiene_filtro() && t.tag.es_unico() {
+        Some("es UNIQUE con filtro FOR (pendiente de verificar contra VFP)".into())
     } else {
         None
     }

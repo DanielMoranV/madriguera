@@ -618,6 +618,46 @@ compuesto `num+STR(lin,3)`), con el código RI que genera Madriguera.
   (mismo efecto: nadie ve un estado intermedio) y escribe en el orden de
   VFP: registros de las hijas, sus CDX, el registro del padre y su CDX.
 
+### 30. Tags descendentes, `FOR` y `UNIQUE`: lo que hace VFP
+
+Medido con `docs/vfp/12_indices.prg` en `SoporteTi\dif12`: tabla libre de
+600 registros (los de recno múltiplo de 25, borrados), siete tags (normal,
+dos descendentes, `FOR act`, `FOR !DELETED()`, `UNIQUE` y uno con NULL) y
+diez operaciones de VFP con la tabla compartida, cada una en su copia.
+
+- **Descendentes: el árbol es ascendente.** VFP guarda las claves de un
+  tag `DESCENDING` en orden ascendente, como en cualquier tag, y lo lee al
+  revés: con claves iguales, el registro mayor sale primero (`600 450 300
+  150`). El lector de Madriguera suponía un árbol descendente: validaba
+  esos tags como «fuera de orden» y buscaba mal en ellos. Ninguna tabla de
+  Sisclin ni Sislab tiene tags descendentes, por eso no se había visto.
+- **`FOR`:** la clave entra o sale del tag cuando el filtro cambia al
+  cambiar un campo; un alta solo entra si lo cumple; `DELETE` y `RECALL`
+  sacan y meten la clave en un tag `FOR !DELETED()`. El orden de escritura
+  es el de siempre: registro, después el CDX.
+- **`UNIQUE`:** al cambiar la clave de un registro, VFP quita su entrada si
+  la tenía, **sin poner en su lugar otro registro con la misma clave**, y
+  mete la nueva solo si ningún registro la tiene ya. Un alta igual. Por eso
+  un tag `UNIQUE` puede quedarse sin una clave que sigue en la tabla (el
+  1 pasa de C001 a Z001 y C001 desaparece del tag, aunque 151, 301 y 451 la
+  tienen); no se puede reconstruir recorriendo la tabla.
+- **El bit 0x04 al partir una raíz hoja:** la hoja izquierda conserva el
+  0x04 de la raíz vieja (atributo 7 → 6) si los bits de registro no crecen;
+  la derecha, no. Salió en las 300 altas, en `FACT` y `UCOD`.
+- **Diferencial:** las diez operaciones hechas por Madriguera sobre la copia
+  sin tocar dan los DBF idénticos y los CDX idénticos salvo la cola de los
+  nodos interiores (lección 20g), con el contador de cambios incluido. El
+  orden de cada tag leído por Madriguera coincide con el de `SET ORDER` en
+  VFP en las once copias.
+- **Aplicado:** el lector recorre los descendentes al revés; `EditorCdx` no
+  necesita nada para ellos. `CambioClave` admite claves que entran o salen
+  (filtro), `UNIQUE` sigue la regla de VFP y `borrar`/`recuperar` mantienen
+  los tags con `DELETED()`. Los tags `FOR` y `UNIQUE` se pueden pedir por su
+  nombre (`buscar --tag`), y `validar-indice` comprueba que un `UNIQUE` no
+  repite claves. La búsqueda por campo y el SQL siguen sin usarlos.
+- **Pendiente:** `UNIQUE` con `FOR` (se rechaza) y la baja en cascada del
+  RI con tags `FOR … DELETED()` en el padre o las hijas (se rechaza).
+
 ## Operación
 
 ### 21. Pruebas y producción, separadas por configuración

@@ -122,9 +122,9 @@ permisos por fuente; TLS recomendado si viajan datos personales.
    Claves de carácter, numéricas y de fecha; búsqueda exacta, por prefijo y por
    rango; tags descendentes; evaluador de expresiones (UPPER, STR, DTOS, PADL,
    BINTOC, IIF…); toda clave encontrada se comprueba contra el registro; modo
-   `verificar` y validación completa de tags. Quedan para más adelante: tags con
-   `FOR` y `UNIQUE` (se listan pero no se usan para buscar), claves con NULL,
-   colación `GENERAL`, índices `.IDX` sueltos y CDX no estructurales.
+   `verificar` y validación completa de tags. Los tags `FOR` y `UNIQUE` se
+   leen pidiéndolos por su nombre (fase 12). Quedan para más adelante: colación
+   `GENERAL`, índices `.IDX` sueltos y CDX no estructurales.
 3. **Consultas y bindings.**
    - *Hecho:* librería Python (`madriguera`, rueda abi3 para Python 3.9+ en
      Windows y Linux): tablas, búsquedas por índice, validación de índices y
@@ -257,6 +257,15 @@ permisos por fuente; TLS recomendado si viajan datos personales.
     con todos los bloqueos a la vez, o nada escrito. Diferencial byte a
     byte contra VFP y prueba real en la copia de pruebas
     (`LECCIONES.md`, 29).
+12. **Tags descendentes, `FOR` y `UNIQUE`** — *hecha*. Medido con VFP 9
+    (`docs/vfp/12_indices.prg`): un tag descendente guarda el árbol
+    ascendente y VFP lo lee al revés (el lector lo tenía mal); un `FOR` mete
+    y saca la clave según el filtro, también al borrar y recuperar con
+    `DELETED()`; un `UNIQUE` nunca pone otro registro en lugar del que se va.
+    Los tres se mantienen al escribir (diferencial byte a byte con VFP en
+    diez operaciones), y los `FOR` y `UNIQUE` se leen pidiéndolos por su
+    nombre, con el orden de VFP (`LECCIONES.md`, 30). Pendiente: `UNIQUE` con
+    `FOR` y la baja en cascada con tags `FOR … DELETED()`.
 
 ## Pruebas
 

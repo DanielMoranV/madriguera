@@ -542,11 +542,23 @@ impl<'a> EditorCdx<'a> {
         } else {
             raiz.attr & !ATTR_RAIZ
         };
+        // Al partir una raíz hoja, la izquierda sigue a la raíz vieja: conserva
+        // su bit 0x04 si los bits de registro no crecen (lección 30, tags
+        // FACT y UCOD tras 300 altas).
+        let attr_izq = match (raiz.hoja, self.originales.get(&p)) {
+            (true, Some(base)) if raiz.attr & ATTR_04 != 0 => {
+                match parametros_hoja(&ent[..c], tag.longitud_clave) {
+                    Some((br, _, _)) if br <= u32::from(base[20]) => attr | ATTR_04,
+                    _ => attr,
+                }
+            }
+            _ => attr,
+        };
         self.nodos.insert(
             a,
             Nodo {
                 hoja: raiz.hoja,
-                attr,
+                attr: attr_izq,
                 izq: None,
                 der: Some(b),
                 ent: ent[..c].to_vec(),

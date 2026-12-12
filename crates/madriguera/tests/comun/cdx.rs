@@ -143,9 +143,8 @@ impl ConstructorCdx {
 fn escribir_arbol(w: &mut Escritor, t: &TagDef, por_pagina: usize) -> usize {
     let mut entradas = t.entradas.clone();
     entradas.sort_by(|a, b| {
-        let o = a.0.cmp(&b.0);
-        let o = if t.descendente { o.reverse() } else { o };
-        o.then(a.1.cmp(&b.1))
+        // VFP guarda ascendentes también los tags descendentes (lección 30).
+        a.0.cmp(&b.0).then(a.1.cmp(&b.1))
     });
     let kl = t.longitud;
 

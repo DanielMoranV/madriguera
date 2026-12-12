@@ -18,7 +18,7 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | Memos | FPT y DBT |
 | Codepages | marca de cabecera o por omisión de la fuente (cp1252, cp850, cp437…) |
 | Fuentes múltiples | `fuente.tabla`, con separación pruebas/producción |
-| CDX | tags, búsqueda exacta, por prefijo y por rango, verificada contra los datos |
+| CDX | tags (también descendentes, `FOR`, `UNIQUE` y con NULL), búsqueda exacta, por prefijo y por rango, verificada contra los datos |
 | CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice`, `relaciones`, `hijos`, `padre`, `validar-relaciones` |
 | Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas; escritura con `abrir_escritura` |
 | Servidor | `madriguera-servidor`: API JSON con tokens, escritura por cliente en fuentes de pruebas, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
@@ -81,7 +81,9 @@ Con varias fuentes, copiar `madriguera.ejemplo.toml` como `madriguera.toml`:
 ```
 
 `buscar` usa el índice si hay un tag para ese campo (o el tag indicado con
-`--tag`) y comprueba cada registro encontrado; si el índice no sirve, recorre
+`--tag`) y comprueba cada registro encontrado. Un tag con `FOR` o `UNIQUE`
+solo se usa pedido con `--tag`, y da lo que VFP recorrería con `SET ORDER TO`
+ese tag: los registros que cumplen el filtro, o una entrada por clave; si el índice no sirve, recorre
 la tabla. En stderr indica cómo se resolvió y cuánto tardó. `--modo verificar`
 hace las dos cosas y falla si no coinciden. Los textos se comparan como en el
 índice: distinguen mayúsculas y se rellenan con espacios.
@@ -173,8 +175,9 @@ blanco (`APPEND BLANK`):
 `--donde` debe identificar exactamente un registro. `CAMPO=` deja el campo en
 blanco (en un memo, sin memo) y `CAMPO=NULL` lo pone a NULL. Cada escritura se
 añade a `madriguera-auditoria.jsonl` junto al archivo de configuración. Se
-rechazan, sin escribir nada, los campos de tags con `FOR`, `UNIQUE` o
-descendentes, los campos general y blob, y las tablas cuyo DBC tiene triggers
+rechazan, sin escribir nada, los campos de tags `UNIQUE` con filtro `FOR`
+(los descendentes, los `FOR` y los `UNIQUE` se mantienen como VFP), los
+campos general y blob, y las tablas cuyo DBC tiene triggers
 o reglas que VFP ejecutaría. Los triggers de integridad referencial del
 asistente de VFP sí se siguen, como VFP: cambiar la clave la propaga a los
 hijos vivos, y una baja da de baja también los hijos (`cascada` en el
@@ -185,9 +188,9 @@ el índice (índice desactualizado), o un tag candidato quedaría con claves
 repetidas, no se escribe nada. Antes de escribir se toman los mismos bloqueos
 que tomaría VFP (registro, cabecera, índice, memo); si FoxPro los tiene más de
 `--espera-bloqueo` segundos (3 por omisión), no se escribe nada. Un alta entra
-en todos los tags, así que la
-bloquea cualquier tag `FOR`, `UNIQUE` o descendente, igual que un trigger de
-insert o una regla del DBC; un campo con valor por omisión en el DBC hay que
+en todos los tags (en un `FOR`, si cumple el filtro; en un `UNIQUE`, si nadie
+tiene ya la clave), así que la bloquea un tag que el motor no mantenga, igual
+que un trigger de insert o una regla del DBC; un campo con valor por omisión en el DBC hay que
 darlo.
 
 ### Como librería

@@ -254,8 +254,8 @@ fn tag_json(tag: &TagIndice) -> Value {
         "tipo": tag.expresion.as_ref().ok().map(|e| letra_tipo(e.tipo())),
         "unico": tag.tag.es_unico(),
         "descendente": tag.tag.descendente,
-        "utilizable": tag.utilizable().is_ok(),
-        "motivo": tag.utilizable().err(),
+        "utilizable": tag.uso_automatico().is_ok(),
+        "motivo": tag.uso_automatico().err(),
     })
 }
 
@@ -706,6 +706,7 @@ async fn validar(
                     "fuera_de_orden": i.fuera_de_orden,
                     "fuera_de_tabla": i.fuera_de_tabla,
                     "registros_repetidos": i.registros_repetidos,
+                    "claves_repetidas": i.claves_repetidas,
                     "registros_ausentes": i.registros_ausentes,
                     "ejemplos_ausentes": i.ejemplos_ausentes,
                     "ausentes_no_comprobados": i.ausentes_no_comprobados,

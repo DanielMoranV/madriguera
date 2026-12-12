@@ -921,8 +921,8 @@ fn tag_a_dict<'py>(py: Python<'py>, tag: &TagIndice) -> PyResult<Bound<'py, PyDi
     )?;
     d.set_item("unico", tag.tag.es_unico())?;
     d.set_item("descendente", tag.tag.descendente)?;
-    d.set_item("utilizable", tag.utilizable().is_ok())?;
-    d.set_item("motivo", tag.utilizable().err())?;
+    d.set_item("utilizable", tag.uso_automatico().is_ok())?;
+    d.set_item("motivo", tag.uso_automatico().err())?;
     Ok(d)
 }
 
@@ -942,6 +942,7 @@ fn informe_a_dict<'py>(
     d.set_item("fuera_de_orden", i.fuera_de_orden)?;
     d.set_item("fuera_de_tabla", i.fuera_de_tabla)?;
     d.set_item("registros_repetidos", i.registros_repetidos)?;
+    d.set_item("claves_repetidas", i.claves_repetidas)?;
     d.set_item("registros_ausentes", i.registros_ausentes)?;
     d.set_item("ejemplos_ausentes", i.ejemplos_ausentes.clone())?;
     d.set_item(

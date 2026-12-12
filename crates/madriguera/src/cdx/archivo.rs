@@ -191,8 +191,35 @@ impl ArchivoCdx {
 
     /// Recorre, en el orden del índice, las entradas con clave dentro de los
     /// límites (comparación byte a byte). En un tag descendente el recorrido
-    /// va de la mayor a la menor.
+    /// va de la mayor a la menor: VFP guarda el árbol ascendente, como el de
+    /// cualquier tag, y lo lee al revés (lección 30), así que las claves
+    /// iguales salen también con el registro de mayor a menor.
     pub fn recorrer_rango(
+        &self,
+        tag: &TagCdx,
+        desde: Bound<&[u8]>,
+        hasta: Bound<&[u8]>,
+        visitar: &mut dyn FnMut(&[u8], u32) -> Resultado<Control>,
+    ) -> Resultado<()> {
+        if !tag.descendente {
+            return self.recorrer_arbol(tag, desde, hasta, visitar);
+        }
+        let mut v: Vec<(Vec<u8>, u32)> = Vec::new();
+        self.recorrer_arbol(tag, desde, hasta, &mut |k, r| {
+            v.push((k.to_vec(), r));
+            Ok(Control::Seguir)
+        })?;
+        for (k, r) in v.iter().rev() {
+            if visitar(k, *r)? == Control::Parar {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Recorre las entradas dentro de los límites en el orden físico del
+    /// árbol (ascendente).
+    fn recorrer_arbol(
         &self,
         tag: &TagCdx,
         desde: Bound<&[u8]>,
@@ -213,13 +240,7 @@ impl ArchivoCdx {
             vigente.ok_or_else(|| self.invalido(format!("el tag {} ya no existe", tag.nombre)))?;
         vigente.relleno = tag.relleno;
         let tag = &vigente;
-        // En orden del árbol, la búsqueda empieza por el límite que se
-        // encuentra primero.
-        let (inicio, fin) = if tag.descendente {
-            (hasta, desde)
-        } else {
-            (desde, hasta)
-        };
+        let (inicio, fin) = (desde, hasta);
         let antes_de_inicio = |k: &[u8]| -> bool {
             match inicio {
                 Bound::Unbounded => false,
@@ -491,13 +512,10 @@ impl ArchivoCdx {
     }
 }
 
-/// `a` va antes que `b` en el orden del árbol del tag.
-fn antes(tag: &TagCdx, a: &[u8], b: &[u8]) -> bool {
-    if tag.descendente {
-        a > b
-    } else {
-        a < b
-    }
+/// `a` va antes que `b` en el orden del árbol del tag: ascendente siempre,
+/// también en los descendentes.
+fn antes(_tag: &TagCdx, a: &[u8], b: &[u8]) -> bool {
+    a < b
 }
 
 fn decodificar_pagina(raw: &[u8], longitud_clave: usize, relleno: u8) -> Result<Pagina, String> {

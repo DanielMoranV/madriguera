@@ -369,44 +369,193 @@ fn indice_desactualizado_no_se_toca() {
     assert_eq!(std::fs::read(e.carpeta().join("docs.cdx")).unwrap(), cdx);
 }
 
-#[test]
-fn tags_unique_o_descendentes_siguen_bloqueados() {
-    let e = Entorno::nuevo();
-    let mut unico = tag_nombre();
-    unico.opciones |= 0x01;
-    let mut desc = tag_doc();
-    desc.descendente = true;
-    desc.entradas.reverse();
-    let ruta = tabla_con_indice(&e.carpeta(), vec![desc, unico]);
-    let antes = std::fs::read(&ruta).unwrap();
-    let mut w = e.abrir("docs");
-    let m = sin_permiso(w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar));
-    assert!(m.contains("UNIQUE"), "{m}");
-    let m = sin_permiso(w.cambiar(1, &[("NUM_DOC", texto("X"))], None, Ejecucion::Aplicar));
-    assert!(m.contains("descendente"), "{m}");
-    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+fn tag_unico_nombre() -> TagDef {
+    // UNIQUE: todos se llaman ANA y solo el 1 está en el tag.
+    let mut t = TagDef::nuevo("UNOM", "NOMBRE", 10, b' ');
+    t.opciones |= 0x01;
+    t.entrada(b"ANA", 1)
+}
+
+fn tags_de(ruta: &Path, tag: &str) -> Vec<(String, u32)> {
+    claves(&Tabla::abrir(ruta).unwrap(), tag)
+        .into_iter()
+        .map(|(k, r)| (String::from_utf8_lossy(&k).trim_end().to_string(), r))
+        .collect()
 }
 
 #[test]
-fn filtro_con_deleted_bloquea_bajas() {
+fn tags_descendentes_se_mantienen() {
+    let e = Entorno::nuevo();
+    let mut desc = tag_doc();
+    desc.nombre = "DDOC".into();
+    desc.descendente = true;
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc(), desc]);
+    let mut w = e.abrir("docs");
+    assert!(
+        w.campos_bloqueados().is_empty(),
+        "{:?}",
+        w.campos_bloqueados()
+    );
+    w.cambiar(2, &[("NUM_DOC", texto("D00009"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    w.agregar(&[("NUM_DOC", texto("D00000"))], Ejecucion::Aplicar)
+        .unwrap();
+    // De mayor a menor (el árbol, ascendente como el de VFP).
+    let r: Vec<u32> = tags_de(&ruta, "DDOC").iter().map(|x| x.1).collect();
+    assert_eq!(r, [2, 5, 4, 3, 1, 6]);
+    assert!(indice_correcto(&Tabla::abrir(&ruta).unwrap()));
+}
+
+#[test]
+fn tag_unique_como_vfp() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc(), tag_unico_nombre()]);
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_altas().is_none());
+    assert!(w.campos_bloqueados().is_empty());
+    // Uno que no está en el tag, a una clave nueva: entra.
+    w.cambiar(2, &[("NOMBRE", texto("LUIS"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(
+        tags_de(&ruta, "UNOM"),
+        [("ANA".into(), 1), ("LUIS".into(), 2)]
+    );
+    // El que tiene ANA, a una clave que ya está: su entrada sale y ningún
+    // otro ANA ocupa su lugar.
+    w.cambiar(1, &[("NOMBRE", texto("LUIS"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(tags_de(&ruta, "UNOM"), [("LUIS".into(), 2)]);
+    // Altas: una clave que falta entra; una que ya está, no.
+    w.agregar(&[("NOMBRE", texto("ANA"))], Ejecucion::Aplicar)
+        .unwrap();
+    w.agregar(&[("NOMBRE", texto("LUIS"))], Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(
+        tags_de(&ruta, "UNOM"),
+        [("ANA".into(), 6), ("LUIS".into(), 2)]
+    );
+    assert!(indice_correcto(&Tabla::abrir(&ruta).unwrap()));
+    // Lectura: pedido por su nombre da lo del tag, como SET ORDER en VFP; por
+    // campo no se usa (no tiene todos los registros).
+    use madriguera::{Criterio, ModoBusqueda, Sobre, Via};
+    let t = Tabla::abrir(&ruta).unwrap();
+    let b = t
+        .buscar(
+            Sobre::Tag("UNOM"),
+            &Criterio::Prefijo(String::new()),
+            ModoBusqueda::Indice,
+        )
+        .unwrap();
+    let n: Vec<u32> = b.registros.iter().map(|r| r.numero).collect();
+    assert_eq!(n, [6, 2]);
+    let b = t
+        .buscar(
+            Sobre::Campo("NOMBRE"),
+            &Criterio::Igual(texto("LUIS")),
+            ModoBusqueda::Auto,
+        )
+        .unwrap();
+    assert!(matches!(b.via, Via::Recorrido { .. }));
+    assert_eq!(b.registros.len(), 3);
+}
+
+#[test]
+fn tags_for_se_mantienen() {
     let e = Entorno::nuevo();
     let mut activos = TagDef::nuevo("ACTIVOS", "NUM_DOC", 6, b' ');
-    activos.opciones |= 0x08; // FOR
+    activos.opciones |= 0x08;
     activos.filtro = Some("!DELETED()".into());
     for i in [1u32, 2, 4, 5] {
         activos = activos.entrada(format!("D{i:05}").as_bytes(), i);
     }
-    tabla_con_indice(&e.carpeta(), vec![tag_doc(), activos]);
+    let mut pagados = TagDef::nuevo("PAGADOS", "NUM_DOC", 6, b' ');
+    pagados.opciones |= 0x08;
+    pagados.filtro = Some("PAGADO".into());
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc(), activos, pagados]);
     let mut w = e.abrir("docs");
-    assert!(w.bloqueo_cambios().is_none());
-    let m = sin_permiso(w.borrar(1, None, Ejecucion::Aplicar));
-    assert!(m.contains("DELETED"), "{m}");
-    sin_permiso(w.recuperar(3, None, Ejecucion::Aplicar));
-    assert!(
-        w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar)
-            .unwrap()
-            .escrito
-    );
+    assert!(w.bloqueo_bajas().is_none() && w.bloqueo_recuperar().is_none());
+    assert!(w.campos_bloqueados().is_empty());
+    let n = |t: &str| -> Vec<u32> { tags_de(&ruta, t).iter().map(|x| x.1).collect() };
+
+    // DELETE y RECALL sacan y meten la clave en el tag con !DELETED().
+    let antes = std::fs::read(ruta.with_extension("cdx")).unwrap();
+    assert!(!w.borrar(1, None, Ejecucion::Simular).unwrap().escrito);
+    assert_eq!(std::fs::read(ruta.with_extension("cdx")).unwrap(), antes);
+    w.borrar(1, None, Ejecucion::Aplicar).unwrap();
+    w.recuperar(3, None, Ejecucion::Aplicar).unwrap();
+    assert_eq!(n("ACTIVOS"), [2, 3, 4, 5]);
+
+    // El filtro de un campo: entra y sale al cambiarlo.
+    w.cambiar(
+        2,
+        &[("PAGADO", Valor::Logico(true))],
+        None,
+        Ejecucion::Aplicar,
+    )
+    .unwrap();
+    w.cambiar(
+        4,
+        &[("PAGADO", Valor::Logico(true))],
+        None,
+        Ejecucion::Aplicar,
+    )
+    .unwrap();
+    assert_eq!(n("PAGADOS"), [2, 4]);
+    w.cambiar(
+        2,
+        &[("PAGADO", Valor::Logico(false))],
+        None,
+        Ejecucion::Aplicar,
+    )
+    .unwrap();
+    // Cambiar la clave de uno que está.
+    w.cambiar(4, &[("NUM_DOC", texto("A00001"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert_eq!(tags_de(&ruta, "PAGADOS"), [("A00001".into(), 4)]);
+    // Un alta que no cumple el filtro no entra; una que sí, entra.
+    w.agregar(&[("NUM_DOC", texto("D00006"))], Ejecucion::Aplicar)
+        .unwrap();
+    w.agregar(
+        &[
+            ("NUM_DOC", texto("D00007")),
+            ("PAGADO", Valor::Logico(true)),
+        ],
+        Ejecucion::Aplicar,
+    )
+    .unwrap();
+    assert_eq!(n("PAGADOS"), [4, 7]);
+    assert_eq!(n("ACTIVOS"), [4, 2, 3, 5, 6, 7]);
+    assert!(indice_correcto(&Tabla::abrir(&ruta).unwrap()));
+    // Un tag FOR pedido por su nombre: solo los registros que cumplen el filtro.
+    use madriguera::{Criterio, ModoBusqueda, Sobre};
+    let t = Tabla::abrir(&ruta).unwrap();
+    for modo in [ModoBusqueda::Indice, ModoBusqueda::Auto] {
+        let b = t
+            .buscar(
+                Sobre::Tag("PAGADOS"),
+                &Criterio::Prefijo(String::new()),
+                modo,
+            )
+            .unwrap();
+        let mut r: Vec<u32> = b.registros.iter().map(|r| r.numero).collect();
+        r.sort_unstable();
+        assert_eq!(r, [4, 7], "{modo:?}");
+    }
+}
+
+#[test]
+fn unique_con_filtro_sigue_bloqueado() {
+    let e = Entorno::nuevo();
+    let mut t = tag_unico_nombre();
+    t.opciones |= 0x08;
+    t.filtro = Some("PAGADO".into());
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc(), t]);
+    let antes = std::fs::read(&ruta).unwrap();
+    let mut w = e.abrir("docs");
+    assert!(w.bloqueo_altas().unwrap().contains("UNIQUE"));
+    let m = sin_permiso(w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar));
+    assert!(m.contains("UNIQUE"), "{m}");
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
 }
 
 #[test]
@@ -1221,17 +1370,6 @@ fn alta_en_blanco_con_autoincremental_y_nulos() {
 #[test]
 fn altas_bloqueadas() {
     let e = Entorno::nuevo();
-    // Un tag UNIQUE no se mantiene: un alta tendría que entrar en él.
-    let mut unico = tag_nombre();
-    unico.opciones |= 0x01;
-    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc(), unico]);
-    let antes = std::fs::read(&ruta).unwrap();
-    let mut w = e.abrir("docs");
-    assert!(w.bloqueo_altas().unwrap().contains("UNIQUE"));
-    let m = sin_permiso_alta(w.agregar(&[("NUM_DOC", texto("X"))], Ejecucion::Aplicar));
-    assert!(m.contains("UNIQUE"), "{m}");
-    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
-
     // Campos general: su blanco no se ha comprobado contra VFP.
     ConstructorDbf::vfp()
         .campo("G", b'G', 4, 0)

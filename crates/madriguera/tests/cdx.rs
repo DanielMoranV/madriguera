@@ -136,9 +136,10 @@ fn directorio_de_tags() {
     let activos = indice.tag("activos").unwrap();
     assert_eq!(activos.tag.filtro.as_deref(), Some("!DELETED()"));
     assert_eq!(activos.tag.expresion, "NUM_DOC");
-    assert!(activos.utilizable().is_err());
+    // FOR y UNIQUE: se pueden pedir por nombre, pero no por campo.
+    assert!(activos.utilizable().is_ok() && activos.uso_automatico().is_err());
     assert!(indice.tag("UNICO").unwrap().tag.es_unico());
-    assert!(indice.tag("UNICO").unwrap().utilizable().is_err());
+    assert!(indice.tag("UNICO").unwrap().uso_automatico().is_err());
     assert!(indice.tag("DOC_DESC").unwrap().tag.descendente);
     assert!(indice.tag("NOMBRE").unwrap().utilizable().is_ok());
     assert_eq!(indice.tag("IMPORTE").unwrap().tag.relleno, 0);
@@ -283,12 +284,13 @@ fn tag_descendente() {
             },
         )
         .unwrap();
-    // De mayor a menor clave.
-    assert_eq!(r, [17, 18, 19, 20, 13, 14, 15, 16, 9, 10, 11, 12]);
+    // De mayor a menor clave y, con la misma clave, de mayor a menor
+    // registro: VFP lee al revés el árbol ascendente (lección 30).
+    assert_eq!(r, [20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9]);
     let r = indice
         .buscar(&t, desc, &Criterio::Igual(texto("0000001000")))
         .unwrap();
-    assert_eq!(r, [1, 2, 3, 4]);
+    assert_eq!(r, [4, 3, 2, 1]);
 }
 
 #[test]

@@ -126,15 +126,17 @@ def test_campo_indexado_mantiene_el_cdx(entorno):
     config, _ = entorno
     with mg.abrir_escritura("prueba.docs", config=config) as e:
         info = e.escribible()
-        assert "NUM_DOC" in info["campos_bloqueados"]
+        # El tag descendente DOC_DESC también se mantiene (fase 12).
+        assert info["campos_bloqueados"] == {}
         assert "IMPORTE" in info["campos_libres"]
-        with pytest.raises(mg.EscrituraNoPermitida, match="NUM_DOC"):
-            e.cambiar(1, {"NUM_DOC": "9999999999"})
+        e.cambiar(1, {"NUM_DOC": "9999999999"})
         e.cambiar(2, {"IMPORTE": "77.25", "NOMBRE": "Zoe"})
     with mg.abrir("prueba.docs", config=config) as t:
         assert all(i["correcto"] for i in t.validar_indice())
         b = t.buscar("IMPORTE", Decimal("77.25"), modo="indice")
         assert b.numeros == [2]
+        b = t.buscar("DOC_DESC", "9999999999", tag=True, modo="indice")
+        assert b.numeros == [1]
 
 
 def test_errores(entorno):
