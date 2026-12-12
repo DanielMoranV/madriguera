@@ -1605,7 +1605,9 @@ fn ri_del_asistente_permite_cambios_sin_clave_y_recall() {
     let (e, _) = entorno_cascada(&[], "NOMBRE");
     let mut w = e.abrir("docs");
     assert!(w.bloqueo_cambios().is_none(), "{:?}", w.bloqueo_cambios());
-    assert!(w.campos_bloqueados()["NOMBRE"].contains("hijo"));
+    // La clave ya no se bloquea: se propaga (fase 11).
+    assert!(!w.campos_bloqueados().contains_key("NOMBRE"));
+    assert_eq!(w.cascada_cambios().next().unwrap().hija, "hijo");
     assert!(w.bloqueo_recuperar().is_none());
     let c: Vec<_> = w.cascada_bajas().collect();
     assert_eq!(c.len(), 1);
@@ -1615,7 +1617,6 @@ fn ri_del_asistente_permite_cambios_sin_clave_y_recall() {
             .unwrap()
             .escrito
     );
-    sin_permiso(w.cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar));
     assert!(!w.recuperar(1, None, Ejecucion::Aplicar).unwrap().escrito);
 }
 
@@ -1802,4 +1803,230 @@ fn trigger_de_insert_bloquea_recall() {
     assert!(w.borrar(1, None, Ejecucion::Aplicar).unwrap().escrito);
     let m = sin_permiso(w.recuperar(1, None, Ejecucion::Aplicar));
     assert!(m.contains("insert"), "{m}");
+}
+
+// ------------------------------------------------- cascada de update (fase 11)
+
+/// `docs` con CDX (tag NOMBRE): ANA, LUIS y PEPE; en el DBC con los triggers
+/// RI del asistente y la hija que construye `hija`.
+fn entorno_update(hija: impl FnOnce(&Path) -> PathBuf) -> (Entorno, PathBuf, PathBuf) {
+    let e = Entorno::nuevo();
+    let dir = e.carpeta();
+    let mut t = ConstructorDbf::vfp()
+        .campo("NOMBRE", b'C', 10, 0)
+        .campo("IMPORTE", b'N', 8, 2);
+    let mut tag = TagDef::nuevo("NOMBRE", "NOMBRE", 10, b' ');
+    for (i, n) in ["ANA", "LUIS", "PEPE"].iter().enumerate() {
+        t = t.registro(b' ', &[n.as_bytes(), b"    1.00"]);
+        tag = tag.entrada(n.as_bytes(), i as u32 + 1);
+    }
+    t.flags = TABLA_DBC | TABLA_CDX;
+    t.backlink = Some("datos.dbc".into());
+    let docs = t.escribir(&dir, "docs.dbf");
+    ConstructorCdx::nuevo(5).tag(tag).escribir(&dir, "docs.cdx");
+    let h = hija(&dir);
+    dbc_con_codigo(&dir, TRIGGERS_RI, &[], Some(&codigo_ri()), &[("hijo", &[])]);
+    (e, docs, h)
+}
+
+/// `hijo.dbf` como [`tabla_hija`] pero con el tag compuesto
+/// `NOMBRE+STR(LIN,3)`, como el de `sc0016`.
+fn hija_compuesta(dir: &Path) -> PathBuf {
+    let mut t = ConstructorDbf::vfp()
+        .campo("NOMBRE", b'C', 10, 0)
+        .campo("LIN", b'N', 3, 0);
+    let filas = [
+        (b' ', "ANA", 1),
+        (b' ', "LUIS", 1),
+        (b'*', "ANA", 9),
+        (b' ', "ANA", 2),
+        (b' ', "LUIS", 2),
+    ];
+    for (b, n, l) in filas {
+        t = t.registro(b, &[n.as_bytes(), format!("{l:>3}").as_bytes()]);
+    }
+    t.flags = TABLA_DBC | TABLA_CDX;
+    t.backlink = Some("datos.dbc".into());
+    let ruta = t.escribir(dir, "hijo.dbf");
+    let mut claves: Vec<(String, u32)> = filas
+        .iter()
+        .enumerate()
+        .map(|(i, (_, n, l))| (format!("{n:<10}{l:>3}"), i as u32 + 1))
+        .collect();
+    claves.sort();
+    let mut tag = TagDef::nuevo("NOMLIN", "NOMBRE+STR(LIN,3)", 13, b' ');
+    for (k, r) in claves {
+        tag = tag.entrada(k.as_bytes(), r);
+    }
+    ConstructorCdx::nuevo(5).tag(tag).escribir(dir, "hijo.cdx");
+    ruta
+}
+
+/// `hijo.dbf` sin índice.
+fn hija_sin_indice(dir: &Path) -> PathBuf {
+    let mut t = ConstructorDbf::vfp()
+        .campo("NOMBRE", b'C', 10, 0)
+        .campo("LIN", b'N', 3, 0);
+    for (b, n, l) in [
+        (b' ', "ANA", "  1"),
+        (b'*', "ANA", "  9"),
+        (b' ', "ANA", "  2"),
+    ] {
+        t = t.registro(b, &[n.as_bytes(), l.as_bytes()]);
+    }
+    t.flags = TABLA_DBC;
+    t.backlink = Some("datos.dbc".into());
+    t.escribir(dir, "hijo.dbf")
+}
+
+fn nombres(ruta: &Path) -> Vec<String> {
+    let t = Tabla::abrir(ruta).unwrap();
+    (1..=t.len())
+        .map(|n| match t.registro(n).unwrap().valor("NOMBRE") {
+            Some(Valor::Texto(s)) => s.trim_end().to_string(),
+            otro => format!("{otro:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn cambio_de_clave_en_cascada() {
+    let (e, docs, hijo) = entorno_update(|d| tabla_hija(d, "NOMBRE"));
+    let mut w = e.abrir("docs");
+    assert!(!w.campos_bloqueados().contains_key("NOMBRE"));
+    let esperado = vec![
+        madriguera::BajaEnCascada {
+            tabla: "hijo".into(),
+            numero: 1,
+        },
+        madriguera::BajaEnCascada {
+            tabla: "hijo".into(),
+            numero: 4,
+        },
+    ];
+    let (antes_docs, antes_hijo) = (std::fs::read(&docs).unwrap(), std::fs::read(&hijo).unwrap());
+    let c = w
+        .cambiar(1, &[("NOMBRE", texto("EVA"))], None, Ejecucion::Simular)
+        .unwrap();
+    assert!(!c.escrito);
+    assert_eq!(c.cascada, esperado);
+    assert_eq!(std::fs::read(&docs).unwrap(), antes_docs);
+    assert_eq!(std::fs::read(&hijo).unwrap(), antes_hijo);
+
+    let c = w
+        .cambiar(1, &[("NOMBRE", texto("EVA"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert!(c.escrito);
+    assert_eq!(c.cascada, esperado);
+    assert_eq!(
+        c.informe("prueba.docs", "cambiar", true)["cascada"][1]["recno"],
+        4
+    );
+    assert_eq!(nombres(&docs), ["EVA", "LUIS", "PEPE"]);
+    // El hijo borrado (3) se queda con la clave vieja, como en VFP.
+    assert_eq!(nombres(&hijo), ["EVA", "LUIS", "ANA", "EVA", "LUIS"]);
+    assert!(indice_correcto(&Tabla::abrir(&docs).unwrap()));
+    assert!(indice_correcto(&Tabla::abrir(&hijo).unwrap()));
+    // El contador de cambios de los CDX, como VFP: dos en el padre y uno por
+    // hijo (lección 29).
+    let contador = |r: &Path| {
+        let b = std::fs::read(r.with_extension("cdx")).unwrap();
+        u32::from_be_bytes(b[8..12].try_into().unwrap())
+    };
+    assert_eq!((contador(&docs), contador(&hijo)), (2, 2));
+
+    // Sin cambiar la clave, nada en cascada.
+    let c = w
+        .cambiar(
+            1,
+            &[("IMPORTE", numero("2")), ("NOMBRE", texto("EVA"))],
+            None,
+            Ejecucion::Aplicar,
+        )
+        .unwrap();
+    assert!(c.escrito && c.cascada.is_empty());
+    // Sin hijos: solo el registro.
+    let c = w
+        .cambiar(3, &[("NOMBRE", texto("RAUL"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert!(c.escrito && c.cascada.is_empty());
+    assert!(indice_correcto(&Tabla::abrir(&docs).unwrap()));
+}
+
+#[test]
+fn cascada_de_update_con_tag_compuesto_y_sin_indice() {
+    let (e, _, hijo) = entorno_update(hija_compuesta);
+    let c = e
+        .abrir("docs")
+        .cambiar(2, &[("NOMBRE", texto("ZOE"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    let n: Vec<u32> = c.cascada.iter().map(|x| x.numero).collect();
+    assert_eq!(n, [2, 5]);
+    assert_eq!(nombres(&hijo), ["ANA", "ZOE", "ANA", "ANA", "ZOE"]);
+    assert!(indice_correcto(&Tabla::abrir(&hijo).unwrap()));
+
+    let (e, _, hijo) = entorno_update(hija_sin_indice);
+    let c = e
+        .abrir("docs")
+        .cambiar(1, &[("NOMBRE", texto("EVA"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    let n: Vec<u32> = c.cascada.iter().map(|x| x.numero).collect();
+    assert_eq!(n, [1, 3]);
+    assert_eq!(nombres(&hijo), ["EVA", "ANA", "EVA"]);
+}
+
+#[test]
+fn cascada_de_update_todo_o_nada() {
+    use madriguera::bloqueo::byte_registro;
+    let (e, docs, hijo) = entorno_update(|d| tabla_hija(d, "NOMBRE"));
+    let mut w = e.abrir("docs");
+    w.esperar_bloqueos(std::time::Duration::from_millis(50));
+    let (antes_docs, antes_hijo) = (std::fs::read(&docs).unwrap(), std::fs::read(&hijo).unwrap());
+    let otro = OtroUsuario::de(&hijo);
+    otro.bloquear(byte_registro(4));
+    bloqueado(
+        w.cambiar(1, &[("NOMBRE", texto("EVA"))], None, Ejecucion::Aplicar),
+        "registro 4 de hijo",
+    );
+    assert_eq!(std::fs::read(&docs).unwrap(), antes_docs, "nada escrito");
+    assert_eq!(std::fs::read(&hijo).unwrap(), antes_hijo, "nada escrito");
+    otro.soltar(byte_registro(4));
+    assert!(otro.todo_libre());
+
+    // Un padre borrado cambia la clave sin propagarla, como VFP.
+    assert!(w.borrar(1, None, Ejecucion::Aplicar).unwrap().escrito);
+    let antes_hijo = std::fs::read(&hijo).unwrap();
+    let c = w
+        .cambiar(1, &[("NOMBRE", texto("X"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert!(c.escrito && c.cascada.is_empty());
+    assert_eq!(std::fs::read(&hijo).unwrap(), antes_hijo);
+    assert_eq!(nombres(&docs)[0], "X");
+
+    // La hija tiene su propio trigger de update (que el motor no sigue).
+    let e = Entorno::nuevo();
+    let dir = e.carpeta();
+    tabla_en_dbc(&dir);
+    tabla_hija(&dir, "NOMBRE");
+    dbc_con_codigo(
+        &dir,
+        TRIGGERS_RI,
+        &[],
+        Some(&codigo_ri()),
+        &[("hijo", &[(15, b"__ri_update_hijo()\0")])],
+    );
+    let m = sin_permiso(e.abrir("docs").cambiar(
+        1,
+        &[("NOMBRE", texto("X"))],
+        None,
+        Ejecucion::Aplicar,
+    ));
+    assert!(m.contains("hijo") && m.contains("no admite cambios"), "{m}");
+
+    let (e2, _, _) = entorno_update(|d| tabla_hija(d, "NOMBRE"));
+    let mut w = e2.abrir("docs");
+    // Clave a NULL: pendiente (la tabla no tiene _NullFlags: valor no válido).
+    assert!(w
+        .cambiar(1, &[("NOMBRE", Valor::Nulo)], None, Ejecucion::Aplicar)
+        .is_err());
 }

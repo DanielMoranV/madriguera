@@ -33,6 +33,7 @@
 //! de pruebas de otra.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -148,6 +149,9 @@ pub struct Escritor {
     /// Hijas que el trigger RI de borrado da de baja en cascada, con su
     /// archivo.
     cascada_bajas: Vec<(crate::ri::Cascada, std::path::PathBuf)>,
+    /// Hijas a las que el trigger RI de update propaga la clave nueva, con
+    /// su archivo.
+    cascada_cambios: Vec<(crate::ri::Cascada, std::path::PathBuf)>,
     /// Opciones con las que se abrió, para abrir las hijas igual.
     opciones: OpcionesApertura,
     /// Motivos del DBC que bloquean los cambios de campos pero no las altas
@@ -232,6 +236,7 @@ impl Escritor {
             bloqueo_borrar: None,
             bloqueo_recall: None,
             cascada_bajas: Vec::new(),
+            cascada_cambios: Vec::new(),
             opciones: opciones.clone(),
             bloqueo_cambios_dbc: Vec::new(),
             bloqueo_altas: None,
@@ -339,6 +344,12 @@ impl Escritor {
     /// al dar de baja un registro.
     pub fn cascada_bajas(&self) -> impl Iterator<Item = &crate::ri::Cascada> {
         self.cascada_bajas.iter().map(|(c, _)| c)
+    }
+
+    /// Hijas a las que el trigger de integridad referencial propaga la clave
+    /// al cambiarla en un registro.
+    pub fn cascada_cambios(&self) -> impl Iterator<Item = &crate::ri::Cascada> {
+        self.cascada_cambios.iter().map(|(c, _)| c)
     }
 
     /// Por qué no se pueden añadir registros, si es el caso.
@@ -707,17 +718,33 @@ impl Escritor {
                     match trigger_ri(&expr, "__ri_update_", &tabla_dbc, ri.as_ref(), |r, n| {
                         r.actualizar(n)
                     }) {
-                        // Con la clave igual, el trigger no hace nada.
+                        // Con la clave igual, el trigger no hace nada; si cambia,
+                        // `cambiar` la propaga a las hijas (lección 29).
                         Ok(cascadas) => {
+                            let carpeta = self.tabla.ruta().parent().map(Path::to_path_buf);
                             for c in cascadas {
-                                self.bloquear_campo(
-                                    &c.expr_padre,
-                                    format!(
-                                        "cambiarlo propaga el valor a {} (integridad referencial \
-                                         en cascada del DBC), pendiente",
-                                        c.hija
+                                match dbc.ruta_tabla(&c.hija) {
+                                    Ok(r) if r.parent() == carpeta.as_deref() => {
+                                        self.cascada_cambios.push((c, r));
+                                    }
+                                    Ok(r) => self.bloquear_campo(
+                                        &c.expr_padre,
+                                        format!(
+                                            "cambiarlo propaga el valor a {}, que no está en la \
+                                             carpeta de la tabla ({})",
+                                            c.hija,
+                                            r.display()
+                                        ),
                                     ),
-                                );
+                                    Err(e) => self.bloquear_campo(
+                                        &c.expr_padre,
+                                        format!(
+                                            "cambiarlo propaga el valor a {}, que no se \
+                                             encuentra: {e}",
+                                            c.hija
+                                        ),
+                                    ),
+                                }
                             }
                         }
                         Err(motivo) => {
@@ -873,7 +900,336 @@ impl Escritor {
         let mut nuevo = antes_crudo.clone();
         let memos = self.poner_campos(&mut nuevo, campos, Some(&antes_crudo), "cambiar")?;
         let claves = self.cambios_de_clave(&antes_crudo, &nuevo)?;
-        self.terminar(numero, antes_crudo, antes, nuevo, memos, claves, ejecucion)
+        let cascadas: Vec<(crate::ri::Cascada, std::path::PathBuf)> = self
+            .cascada_cambios
+            .iter()
+            // En un registro borrado VFP cambia la clave sin propagarla
+            // (lección 29).
+            .filter(|_| antes_crudo.first() != Some(&BANDERA_BORRADO))
+            .filter(|(c, _)| self.campo_cambia(&c.expr_padre, &antes_crudo, &nuevo))
+            .cloned()
+            .collect();
+        if cascadas.is_empty() {
+            self.terminar(numero, antes_crudo, antes, nuevo, memos, claves, ejecucion)
+        } else {
+            let p = Pendiente {
+                antes_crudo,
+                antes,
+                nuevo,
+                memos,
+                claves,
+            };
+            self.cambiar_en_cascada(numero, p, &cascadas, ejecucion)
+        }
+    }
+
+    /// Si los bytes de un campo (o su bit NULL) cambian.
+    fn campo_cambia(&self, campo: &str, antes: &[u8], nuevo: &[u8]) -> bool {
+        let cab = self.tabla.cabecera();
+        let Some(c) = cab
+            .campos
+            .iter()
+            .find(|c| c.nombre.eq_ignore_ascii_case(campo))
+        else {
+            return false;
+        };
+        let r = c.desplazamiento..c.desplazamiento + c.longitud;
+        antes[r.clone()] != nuevo[r] || self.es_nulo(campo, antes) != self.es_nulo(campo, nuevo)
+    }
+
+    /// Si un campo está a NULL en unos bytes de registro.
+    fn es_nulo(&self, campo: &str, crudo: &[u8]) -> bool {
+        let cab = self.tabla.cabecera();
+        let Some(c) = cab
+            .campos
+            .iter()
+            .find(|c| c.nombre.eq_ignore_ascii_case(campo))
+        else {
+            return false;
+        };
+        match (c.bit_nulo, cab.indice_nullflags) {
+            (Some(bit), Some(i)) => {
+                let nf = &cab.campos[i];
+                crudo
+                    .get(nf.desplazamiento + bit / 8)
+                    .is_some_and(|b| b & (1 << (bit % 8)) != 0)
+            }
+            _ => false,
+        }
+    }
+
+    /// `REPLACE` de la clave con el trigger de update del asistente RI de
+    /// VFP (lección 29): el valor nuevo pasa a los hijos vivos que tenían
+    /// la clave vieja en cada hija, y luego se escribe el registro. Como la
+    /// transacción del trigger, o se escribe todo o nada: todo se prepara
+    /// (y se comprueba el índice) antes de escribir, con todos los bloqueos
+    /// a la vez.
+    fn cambiar_en_cascada(
+        &mut self,
+        numero: u32,
+        p: Pendiente,
+        cascadas: &[(crate::ri::Cascada, std::path::PathBuf)],
+        ejecucion: Ejecucion,
+    ) -> Resultado<Cambio> {
+        let cab = self.tabla.cabecera().clone();
+        let mut hijas: Vec<HijaCambio> = Vec::new();
+        for (c, ruta) in cascadas {
+            let campo_p = cab
+                .campos
+                .iter()
+                .find(|x| x.nombre.eq_ignore_ascii_case(&c.expr_padre))
+                .ok_or_else(|| {
+                    self.no_permitida(format!("no existe el campo {} de la cascada", c.expr_padre))
+                })?;
+            if self.es_nulo(&campo_p.nombre, &p.nuevo)
+                || self.es_nulo(&campo_p.nombre, &p.antes_crudo)
+            {
+                return Err(self.no_permitida(format!(
+                    "{} es NULL antes o después del cambio; la cascada a {} con NULL está \
+                     pendiente",
+                    campo_p.nombre, c.hija
+                )));
+            }
+            let h = Escritor::abrir(ruta, self.opciones.clone())?;
+            if let Some(m) = h.bloqueo_cambios() {
+                return Err(self.no_permitida(format!(
+                    "la cascada de update llega a {}, que no admite cambios: {m}",
+                    c.hija
+                )));
+            }
+            let campo_h = h
+                .tabla
+                .cabecera()
+                .campos
+                .iter()
+                .find(|x| x.nombre.eq_ignore_ascii_case(&c.expr_hija) && !x.es_sistema())
+                .cloned()
+                .ok_or_else(|| {
+                    self.no_permitida(format!(
+                        "{} no tiene el campo {} de la cascada",
+                        c.hija, c.expr_hija
+                    ))
+                })?;
+            if let Some(m) = h.bloqueo_campos.get(&campo_h.nombre) {
+                return Err(self.no_permitida(format!(
+                    "la cascada de update llega a {}.{}, que no se puede cambiar: {m}",
+                    c.hija, campo_h.nombre
+                )));
+            }
+            if h.cascada_cambios
+                .iter()
+                .any(|(c2, _)| c2.expr_padre.eq_ignore_ascii_case(&campo_h.nombre))
+            {
+                return Err(self.no_permitida(format!(
+                    "la cascada de update llega a {}.{}, que tiene su propia cascada (pendiente)",
+                    c.hija, campo_h.nombre
+                )));
+            }
+            if campo_p.tipo != TipoCampo::Caracter
+                || campo_h.tipo != TipoCampo::Caracter
+                || campo_p.longitud != campo_h.longitud
+                || self.tabla.codepage() != h.tabla.codepage()
+            {
+                return Err(self.no_permitida(format!(
+                    "la cascada de {} a {}.{} solo se admite entre campos de texto de la misma \
+                     longitud y codepage (pendiente)",
+                    campo_p.nombre, c.hija, campo_h.nombre
+                )));
+            }
+            let rp = campo_p.desplazamiento..campo_p.desplazamiento + campo_p.longitud;
+            let vieja = p.antes_crudo[rp.clone()].to_vec();
+            let nueva = p.nuevo[rp].to_vec();
+            let hijos = hijos_con_clave(&h, &campo_h, &c.expr_hija, &vieja)?;
+            let rh = campo_h.desplazamiento..campo_h.desplazamiento + campo_h.longitud;
+            let mut cambios = Vec::with_capacity(hijos.len());
+            for (n, antes_h) in hijos {
+                let mut nuevo_h = antes_h.clone();
+                nuevo_h[rh.clone()].copy_from_slice(&nueva);
+                let claves_h = h.cambios_de_clave(&antes_h, &nuevo_h)?;
+                cambios.push(HijoCambio {
+                    numero: n,
+                    antes: antes_h,
+                    nuevo: nuevo_h,
+                    claves: claves_h,
+                });
+            }
+            hijas.push(HijaCambio {
+                nombre: c.hija.clone(),
+                h,
+                campo: campo_h,
+                vieja,
+                hijos: cambios,
+            });
+        }
+        let Pendiente {
+            antes_crudo,
+            antes,
+            mut nuevo,
+            memos,
+            claves,
+        } = p;
+        let despues = self.decodificar_con_memos(numero, &nuevo, &memos)?;
+        let cascada: Vec<BajaEnCascada> = hijas
+            .iter()
+            .flat_map(|hc| {
+                hc.hijos.iter().map(|x| BajaEnCascada {
+                    tabla: hc.nombre.clone(),
+                    numero: x.numero,
+                })
+            })
+            .collect();
+
+        if ejecucion == Ejecucion::Simular {
+            // Se prepara el índice en memoria para descubrir ya lo que haría
+            // fallar la escritura (claves que no están, candidatos).
+            if let Some(cdx) = &self.cdx {
+                Self::preparar_cdx(cdx, numero, &claves)?;
+            }
+            for hc in &hijas {
+                if let Some(cdx) = &hc.h.cdx {
+                    Self::preparar_cdx_varios(cdx, &hc.claves_por_registro())?;
+                }
+            }
+            return Ok(Cambio {
+                numero,
+                antes,
+                despues,
+                escrito: false,
+                cascada,
+            });
+        }
+
+        // Todos los bloqueos a la vez: el registro (con su índice y su memo
+        // si hace falta) y los hijos (con el índice de su tabla).
+        let mut pedidos = vec![Pedido {
+            archivo: Arc::clone(&self.archivo),
+            byte: bloqueo::byte_registro(numero),
+            que: format!("el registro {numero}"),
+        }];
+        if let (false, Some(cdx)) = (claves.is_empty(), &self.cdx) {
+            pedidos.push(Pedido {
+                archivo: Arc::clone(&cdx.archivo),
+                byte: bloqueo::BYTE_INDICE,
+                que: "el índice".into(),
+            });
+        }
+        if let (false, Some(fpt)) = (memos.is_empty(), &self.memo) {
+            pedidos.push(Pedido {
+                archivo: Arc::clone(fpt),
+                byte: bloqueo::BYTE_MEMO,
+                que: "el archivo memo".into(),
+            });
+        }
+        for hc in &hijas {
+            for x in &hc.hijos {
+                pedidos.push(Pedido {
+                    archivo: Arc::clone(&hc.h.archivo),
+                    byte: bloqueo::byte_registro(x.numero),
+                    que: format!("el registro {} de {}", x.numero, hc.nombre),
+                });
+            }
+            if let (true, Some(cdx)) = (hc.hijos.iter().any(|x| !x.claves.is_empty()), &hc.h.cdx) {
+                pedidos.push(Pedido {
+                    archivo: Arc::clone(&cdx.archivo),
+                    byte: bloqueo::BYTE_INDICE,
+                    que: format!("el índice de {}", hc.nombre),
+                });
+            }
+        }
+        let _bloqueos = bloqueo::tomar(&pedidos, self.espera_bloqueo)?;
+        for x in &pedidos {
+            x.archivo.asegurar_tamano()?;
+        }
+        // Bajo los bloqueos: todo sigue como se leyó.
+        if self.releer_crudo(numero)? != antes_crudo {
+            return Err(Error::RegistroCambio {
+                tabla: self.tabla.ruta().to_path_buf(),
+                numero,
+                motivo: "otro proceso escribió el registro mientras se preparaba el cambio".into(),
+            });
+        }
+        if !claves.is_empty() {
+            self.comprobar_tags()?;
+        }
+        for hc in &mut hijas {
+            hc.h.tabla.refrescar()?;
+            let ahora: Vec<(u32, Vec<u8>)> =
+                hijos_con_clave(&hc.h, &hc.campo, &hc.campo.nombre, &hc.vieja)?;
+            let iguales = ahora.len() == hc.hijos.len()
+                && ahora
+                    .iter()
+                    .zip(&hc.hijos)
+                    .all(|((n, b), x)| *n == x.numero && *b == x.antes);
+            if !iguales {
+                return Err(Error::RegistroCambio {
+                    tabla: self.tabla.ruta().to_path_buf(),
+                    numero,
+                    motivo: format!(
+                        "otro proceso cambió los registros hijos de {} mientras se preparaba el \
+                         cambio",
+                        hc.nombre
+                    ),
+                });
+            }
+            if hc.hijos.iter().any(|x| !x.claves.is_empty()) {
+                hc.h.comprobar_tags()?;
+            }
+        }
+        // Los índices, en memoria, antes de escribir nada.
+        let editor = match &self.cdx {
+            // VFP lo cuenta dos veces: el REPLACE y la transacción del
+            // trigger (lección 29).
+            Some(cdx) => Self::preparar_cdx(cdx, numero, &claves)?.map(|e| e.contar(2)),
+            None => None,
+        };
+        let mut editores = Vec::with_capacity(hijas.len());
+        for hc in &hijas {
+            editores.push(match &hc.h.cdx {
+                // Una vez por hijo, como los REPLACE del trigger.
+                Some(cdx) => Self::preparar_cdx_varios(cdx, &hc.claves_por_registro())?.map(|e| {
+                    e.contar(hc.hijos.iter().filter(|x| !x.claves.is_empty()).count() as u32)
+                }),
+                None => None,
+            });
+        }
+
+        let hoy = Local::now().date_naive();
+        for (hc, ed) in hijas.iter().zip(editores) {
+            for x in &hc.hijos {
+                hc.h.archivo
+                    .escribir_en(hc.h.tabla.offset(x.numero), &x.nuevo)?;
+            }
+            if !hc.hijos.is_empty() {
+                hc.h.archivo.sincronizar()?;
+                if let Some(ed) = ed {
+                    ed.escribir()?;
+                }
+                hc.h.actualizar_fecha(hoy)?;
+            }
+        }
+        for m in &memos {
+            let campo = &cab.campos[m.campo];
+            let rango = campo.desplazamiento..campo.desplazamiento + campo.longitud;
+            let viejo =
+                u32::from_le_bytes(nuevo[rango.clone()].try_into().expect("puntero de 4 bytes"));
+            let bloque = self.escribir_memo(viejo, &m.datos)?;
+            nuevo[rango].copy_from_slice(&bloque.to_le_bytes());
+        }
+        self.archivo
+            .escribir_en(self.tabla.offset(numero), &nuevo)?;
+        self.archivo.sincronizar()?;
+        if let Some(ed) = editor {
+            ed.escribir()?;
+        }
+        self.actualizar_fecha(hoy)?;
+        self.tabla.refrescar()?;
+        Ok(Cambio {
+            numero,
+            antes,
+            despues,
+            escrito: true,
+            cascada,
+        })
     }
 
     /// Pone los campos en los bytes del registro. Los memos quedan pendientes
@@ -1011,10 +1367,31 @@ impl Escritor {
         numero: u32,
         claves: &[CambioClave],
     ) -> Resultado<Option<EditorCdx<'c>>> {
-        if claves.is_empty() {
+        Self::preparar_cdx_varios(cdx, &[(numero, claves)])
+    }
+
+    /// Como [`Self::preparar_cdx`], para los cambios de clave de varios
+    /// registros en un mismo editor.
+    fn preparar_cdx_varios<'c>(
+        cdx: &'c CdxEscribible,
+        cambios: &[(u32, &[CambioClave])],
+    ) -> Resultado<Option<EditorCdx<'c>>> {
+        if cambios.iter().all(|(_, c)| c.is_empty()) {
             return Ok(None);
         }
         let mut ed = EditorCdx::nuevo(&cdx.archivo)?;
+        for &(numero, claves) in cambios {
+            Self::aplicar_claves(cdx, &mut ed, numero, claves)?;
+        }
+        Ok(Some(ed))
+    }
+
+    fn aplicar_claves(
+        cdx: &CdxEscribible,
+        ed: &mut EditorCdx<'_>,
+        numero: u32,
+        claves: &[CambioClave],
+    ) -> Resultado<()> {
         for c in claves {
             let t = &cdx.tags[c.tag];
             if t.candidato {
@@ -1036,7 +1413,7 @@ impl Escritor {
             ed.borrar(&t.tag, &c.vieja, numero)?;
             ed.insertar(&t.tag, &c.nueva, numero)?;
         }
-        Ok(Some(ed))
+        Ok(())
     }
 
     /// Decodifica un registro cuyos memos nuevos aún no están en el FPT: su
@@ -1650,6 +2027,91 @@ impl Escritor {
 /// en I, B, Y, T, los punteros de memo y `_NullFlags`.
 /// Registros vivos de `tabla` con `clave` en el tag `tag`, en orden del
 /// índice: lo que recorre `SEEK` + `SCAN WHILE` con `SET DELETED ON`.
+/// Un cambio de un registro ya preparado, a falta de escribirlo.
+struct Pendiente {
+    antes_crudo: Vec<u8>,
+    antes: Registro,
+    nuevo: Vec<u8>,
+    memos: Vec<MemoPendiente>,
+    claves: Vec<CambioClave>,
+}
+
+/// Una tabla hija en una cascada de update, con los hijos que cambian.
+struct HijaCambio {
+    nombre: String,
+    h: Escritor,
+    campo: crate::dbf::Campo,
+    /// Bytes de la clave vieja del padre.
+    vieja: Vec<u8>,
+    hijos: Vec<HijoCambio>,
+}
+
+struct HijoCambio {
+    numero: u32,
+    antes: Vec<u8>,
+    nuevo: Vec<u8>,
+    claves: Vec<CambioClave>,
+}
+
+impl HijaCambio {
+    fn claves_por_registro(&self) -> Vec<(u32, &[CambioClave])> {
+        self.hijos
+            .iter()
+            .map(|x| (x.numero, x.claves.as_slice()))
+            .collect()
+    }
+}
+
+/// Hijos vivos (número y bytes, en orden físico) cuyo campo `campo` es igual
+/// a la clave `vieja` con `SET EXACT OFF`, como el `SCAN FOR` del trigger de
+/// update del asistente (mismo largo: bytes iguales). Busca por un tag cuya
+/// expresión sea el campo o empiece por `campo+` (como `num_bol+cod_ser`);
+/// si no hay, recorre la tabla. Lo encontrado se comprueba sobre los bytes.
+fn hijos_con_clave(
+    h: &Escritor,
+    campo: &crate::dbf::Campo,
+    expresion: &str,
+    vieja: &[u8],
+) -> Resultado<Vec<(u32, Vec<u8>)>> {
+    let tabla = &h.tabla;
+    let normal = |e: &str| e.replace(' ', "").to_ascii_uppercase();
+    let expr = normal(expresion);
+    let tag = tabla.indice()?.and_then(|i| {
+        i.tags()
+            .iter()
+            .filter(|t| t.tag.filtro.is_none() && t.expresion.is_ok())
+            .find(|t| {
+                let e = normal(&t.tag.expresion);
+                e == expr || e.starts_with(&format!("{expr}+"))
+            })
+            .map(|t| t.tag.nombre.clone())
+    });
+    let r = campo.desplazamiento..campo.desplazamiento + campo.longitud;
+    let es_hijo = |b: &[u8]| b.first() != Some(&BANDERA_BORRADO) && b[r.clone()] == *vieja;
+    let candidatos: Vec<u32> = match tag {
+        Some(tag) => {
+            let texto = tabla.codepage().decodificar(vieja);
+            tabla
+                .buscar(
+                    crate::indice::Sobre::Tag(&tag),
+                    &crate::indice::Criterio::Prefijo(texto),
+                    crate::indice::ModoBusqueda::Indice,
+                )?
+                .registros
+                .iter()
+                .map(|x| x.numero)
+                .collect()
+        }
+        None => (1..=tabla.len()).collect(),
+    };
+    let mut v: Vec<(u32, Vec<u8>)> = Vec::new();
+    for trozo in candidatos.chunks(4096) {
+        v.extend(tabla.crudos(trozo)?.into_iter().filter(|(_, b)| es_hijo(b)));
+    }
+    v.sort_by_key(|(n, _)| *n);
+    Ok(v)
+}
+
 fn hijos_vivos(tabla: &Tabla, tag: &str, clave: &Valor) -> Resultado<Vec<u32>> {
     let b = tabla.buscar(
         crate::indice::Sobre::Tag(tag),

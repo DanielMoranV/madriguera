@@ -229,7 +229,8 @@ impl PyEscritor {
     }
 
     /// Qué se puede escribir: `cambios`, `bajas`, `recuperar` y `altas`
-    /// (`True` o `{"no": motivo}`), `cascada_bajas`, `obligatorios_alta`,
+    /// (`True` o `{"no": motivo}`), `cascada_bajas`, `cascada_cambios`,
+    /// `obligatorios_alta`,
     /// `campos_libres` y
     /// `campos_bloqueados` (campo → motivo).
     fn escribible(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

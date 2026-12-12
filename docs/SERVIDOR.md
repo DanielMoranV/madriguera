@@ -289,7 +289,8 @@ Mantiene el CDX y los memos como VFP. Lo que el motor aún no sabe mantener
 general) se rechaza con `422 escritura_no_permitida` sin escribir nada. Los
 triggers de integridad referencial del asistente de VFP sí se siguen: una
 baja da de baja también los registros hijos de las tablas de la misma
-fuente, y la respuesta los lista en `cascada`;
+fuente, y cambiar la clave la propaga a los hijos vivos; la respuesta los
+lista en `cascada`;
 `GET …/escribible` dice de antemano qué campos y operaciones se pueden usar.
 En Linux, la carpeta tiene que estar montada con `cache=none`
 (`docs/LECCIONES.md`, 20m): si no, el servidor rechaza la escritura.
@@ -558,7 +559,7 @@ Un cliente con la fuente en `escribir` (solo fuentes con `modo = "escritura"`)
 puede usar `INSERT`, `UPDATE` y `DELETE` sobre sus tablas. Se escribe con el
 mismo motor que la API HTTP: bloqueos de VFP 9, índices CDX mantenidos,
 integridad referencial del DBC (un `DELETE` da de baja en cascada los
-hijos), campos ocultos que no existen y una línea de auditoría por registro
+hijos y un `UPDATE` de la clave la propaga), campos ocultos que no existen y una línea de auditoría por registro
 con el cliente y la sentencia (`"sql"`).
 
 ```sql

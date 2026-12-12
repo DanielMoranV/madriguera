@@ -110,8 +110,8 @@ pub(crate) struct EditorCdx<'a> {
     /// Bits de registro que necesitaba una hoja en memoria antes de partirse
     /// (sus claves más la nueva). Decide el bit 0x04, ver [`codificar`].
     bits_en_memoria: HashMap<u64, u32>,
-    /// Incrementar el contador de cambios de la cabecera al escribir.
-    contar_cambio: bool,
+    /// Cuánto incrementar el contador de cambios de la cabecera al escribir.
+    cambios: u32,
 }
 
 /// Contador de cambios del CDX: bytes 8 a 11 de la cabecera del archivo,
@@ -140,7 +140,7 @@ impl<'a> EditorCdx<'a> {
             liberadas: Vec::new(),
             formato: HashMap::new(),
             bits_en_memoria: HashMap::new(),
-            contar_cambio: true,
+            cambios: 1,
         })
     }
 
@@ -148,7 +148,15 @@ impl<'a> EditorCdx<'a> {
     /// en exclusiva. Para repetir los experimentos hechos así.
     #[cfg(test)]
     pub fn sin_contador(mut self) -> Self {
-        self.contar_cambio = false;
+        self.cambios = 0;
+        self
+    }
+
+    /// Incrementa el contador de cambios en `n` en vez de en uno: VFP lo
+    /// incrementa una vez por operación, y una cascada de update hace varias
+    /// en el mismo índice (lección 29).
+    pub fn contar(mut self, n: u32) -> Self {
+        self.cambios = n;
         self
     }
 
@@ -609,10 +617,10 @@ impl<'a> EditorCdx<'a> {
         for (p, b) in paginas.iter().filter(|(p, _)| *p < self.tamano_inicial) {
             self.archivo.escribir_en(*p, b)?;
         }
-        if self.contar_cambio {
+        if self.cambios > 0 {
             let mut c = [0u8; 4];
             self.archivo.leer_exacto(CONTADOR_DE_CAMBIOS, &mut c)?;
-            let siguiente = u32::from_be_bytes(c).wrapping_add(1);
+            let siguiente = u32::from_be_bytes(c).wrapping_add(self.cambios);
             self.archivo
                 .escribir_en(CONTADOR_DE_CAMBIOS, &siguiente.to_be_bytes())?;
         }

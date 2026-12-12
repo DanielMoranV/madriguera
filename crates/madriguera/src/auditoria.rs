@@ -87,6 +87,10 @@ impl Escritor {
                 .cascada_bajas()
                 .map(|c| format!("{} por {}", c.hija, c.expr_hija))
                 .collect::<Vec<_>>(),
+            "cascada_cambios": self
+                .cascada_cambios()
+                .map(|c| format!("{} por {}", c.hija, c.expr_hija))
+                .collect::<Vec<_>>(),
             "altas": permiso(self.bloqueo_altas()),
             "obligatorios_alta": self.obligatorios_alta(),
             "campos_libres": libres,

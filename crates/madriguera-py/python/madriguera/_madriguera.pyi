@@ -234,7 +234,10 @@ class Escritor:
         *,
         si_coincide: Optional[dict[str, Escribible]] = None,
         simular: bool = False,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """REPLACE. Si cambia la clave de un trigger de integridad referencial
+        en cascada del asistente de VFP, la propaga a los hijos vivos; el
+        resultado los lista en `cascada` (`[{"tabla", "recno"}]`)."""
     def borrar(
         self,
         recno: int,

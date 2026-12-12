@@ -619,6 +619,12 @@ fn mostrar_escribible(e: &Escritor, json: bool) -> Res<()> {
         ),
         Some(m) => println!("cambios          no: {m}"),
     }
+    for c in e.cascada_cambios() {
+        println!(
+            "  cambiar {} lo propaga a los hijos de {} por {}",
+            c.expr_padre, c.hija, c.expr_hija
+        );
+    }
     match e.bloqueo_bajas() {
         None if e.cascada_bajas().next().is_none() => println!("bajas            sí"),
         None => println!("bajas            sí, en cascada"),

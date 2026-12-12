@@ -509,8 +509,8 @@ Sisclin.
 - **Aplicado:** `ri.rs` reconoce el código del asistente letra por letra
   (sin comentarios, mayúsculas ni espacios); si alguien lo toca, la tabla
   sigue bloqueada. Con un trigger reconocido:
-  - los cambios se permiten salvo en los campos clave de la cascada de
-    update (cambiar la clave queda pendiente);
+  - los cambios se permiten en todos los campos; cambiar la clave de la
+    cascada de update la propaga a los hijos (lección 29);
   - `borrar` da de baja los hijos como VFP, tomando a la vez los bloqueos
     del registro y de todos los hijos, y escribiendo los hijos antes que
     el registro. Exige que las hijas estén en la misma carpeta, admitan
@@ -573,6 +573,40 @@ datafusion-postgres 0.19 y DataFusion 55.
   _recno = ?` de Eloquent recorría la tabla entera.
 - **Aplicado:** `sql/escritura.rs` (gancho propio delante de los demás) y
   el plan `_recno` de `sql/proveedor.rs`.
+
+### 29. Cascada de update: la clave nueva a los hijos vivos
+
+Medido con `docs/vfp/11_ri_update.prg` en `SoporteTi\dif11` (DBC `RID`:
+`p`; `h1` con tag `num` y un hijo borrado; `h2` con tag `num` y otro
+compuesto `num+STR(lin,3)`), con el código RI que genera Madriguera.
+
+- **Qué hace VFP** (`REPLACE num WITH "P7"` en P2, tabla compartida): pasa
+  la clave nueva a los hijos vivos de las dos hijas, en orden físico. El
+  hijo borrado se queda con la clave vieja (`SET DELETED ON` en el
+  trigger). Todo va dentro de `BEGIN TRANSACTION`: si un hijo no se puede
+  bloquear, no se escribe nada.
+- **Padre borrado:** cambiar la clave de un registro borrado no la propaga
+  (copia `d`: `DELETE` de P4 y después `REPLACE num WITH "P9"`; los hijos
+  vivos de P4 siguen con `P4` y sus CDX no cambian).
+- **Contador de cambios del CDX** (lección 20k): el del padre sube **2**
+  con un solo `REPLACE`, y el de cada hija sube uno por hijo cambiado
+  (`h1` 3, `h2` 2). Sin trigger, el mismo `REPLACE` sube uno.
+- **Diferencial:** el mismo cambio de Madriguera sobre una copia de la base
+  deja `p`, `h1`, `h2`, sus CDX y el DBC idénticos byte a byte a los de VFP
+  sobre `dif11\a`. La primera vez solo diferían los contadores.
+- **Aplicado:** `cambiar` con la clave de una cascada abre las hijas,
+  busca los hijos vivos con la clave vieja (por un tag que sea el campo o
+  empiece por `campo+`, o recorriendo la tabla), prepara en memoria el
+  registro, los hijos y todos los CDX, toma a la vez los bloqueos de todo,
+  comprueba que nada cambió y escribe las hijas y después el padre. Se
+  rechaza si una hija no admite cambios o tiene su propio trigger de update
+  sobre ese campo, si la clave es NULL o si los campos no son de texto de
+  la misma longitud. El informe lista los hijos en `cascada`.
+- **Real** (copia de pruebas): `sc0011.NUM_DOC` → `sc0012` (1 hijo) y
+  `sc0015.NUM_BOL` → `sc0016` (13 hijos, tag compuesto), cambiados y
+  devueltos a su valor; los índices validan.
+- **Pendiente:** el orden de escrituras no se midió con Process Monitor
+  (falta la traza); Madriguera usa el de la baja en cascada (lección 26).
 
 ## Operación
 

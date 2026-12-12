@@ -224,12 +224,10 @@ permisos por fuente; TLS recomendado si viajan datos personales.
 8. **Integridad referencial del DBC** — *hecha*. `ri.rs` reconoce el código
    que genera el asistente RI de VFP 9 en los procedimientos almacenados
    (`StoredProceduresSource`) regenerándolo con sus plantillas y comparando.
-   Con los triggers reconocidos, las tablas padre admiten cambios salvo en la
-   clave y `RECALL`, y `borrar` da de baja en cascada los hijos como VFP
+   Con los triggers reconocidos, las tablas padre admiten cambios y `RECALL`, y `borrar` da de baja en cascada los hijos como VFP
    (orden medido con Process Monitor, diferencial byte a byte;
    `LECCIONES.md`, 26). El informe lleva `cascada: [{tabla, recno}]`.
-   Pendiente: cambiar la clave del padre (cascada de update), cascadas
-   anidadas y las variantes restrict.
+   Pendiente: cascadas anidadas y las variantes restrict.
 9. **Relaciones** — *hecha*. `relaciones.rs` junta tres orígenes: los
    objetos `Relation` vivos del DBC, las cascadas del código RI que el DBC
    no tenga y las `[[relacion]]` de la configuración (`fuente.tabla.campo`,
@@ -253,6 +251,12 @@ permisos por fuente; TLS recomendado si viajan datos personales.
     Laravel y psycopg. Sin transacciones en un DBF: lo escrito dentro de
     `BEGIN` queda escrito, y un `ROLLBACK` que tendría que deshacerlo da
     error `25P02` en lugar de fingir.
+11. **Cascada de update del RI** — *hecha*. Cambiar la clave de un padre
+    (`sc0011.NUM_DOC`, `sc0015.NUM_BOL`, `sc0017.NUM_FAC`) la pasa a sus
+    hijos vivos como el trigger del asistente: todo preparado en memoria y
+    con todos los bloqueos a la vez, o nada escrito. Diferencial byte a
+    byte contra VFP y prueba real en la copia de pruebas
+    (`LECCIONES.md`, 29).
 
 ## Pruebas
 
