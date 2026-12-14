@@ -248,10 +248,32 @@ impl std::fmt::Debug for Escritor {
     }
 }
 
+/// Veces que se intenta abrir para escribir si el índice cambia mientras se
+/// lee (VFP escribiendo a la vez).
+const REINTENTOS_APERTURA: u32 = 5;
+
 impl Escritor {
     /// Abre la tabla en lectura y escritura y calcula qué se puede escribir.
     /// Solo lo usa [`crate::fuentes::Fuente::abrir_escritura`].
+    ///
+    /// Si otro proceso (VFP) cambia el índice mientras se lee para calcularlo,
+    /// se vuelve a abrir: aún no se ha escrito nada. Si sigue cambiando, da
+    /// [`Error::ArchivoCambio`], para que quien llama pueda reintentar, en vez
+    /// de dar la tabla por no escribible.
     pub(crate) fn abrir(ruta: &std::path::Path, opciones: OpcionesApertura) -> Resultado<Self> {
+        let mut intento = 1;
+        loop {
+            match Self::abrir_una_vez(ruta, opciones.clone()) {
+                Err(Error::ArchivoCambio { .. }) if intento < REINTENTOS_APERTURA => {
+                    std::thread::sleep(std::time::Duration::from_millis(50 * intento as u64));
+                    intento += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn abrir_una_vez(ruta: &std::path::Path, opciones: OpcionesApertura) -> Resultado<Self> {
         let archivo = Arc::new(ArchivoEscritura::abrir(ruta)?);
         let origen: Arc<dyn Origen> = Arc::clone(&archivo) as Arc<dyn Origen>;
         let tabla = Tabla::abrir_sobre(origen, opciones.clone())?;
@@ -277,7 +299,7 @@ impl Escritor {
             auditoria: None,
             cliente: None,
         };
-        e.calcular_bloqueos();
+        e.calcular_bloqueos()?;
         Ok(e)
     }
 
@@ -643,7 +665,7 @@ impl Escritor {
             })
     }
 
-    fn calcular_bloqueos(&mut self) {
+    fn calcular_bloqueos(&mut self) -> Resultado<()> {
         let mut todo: Vec<String> = Vec::new();
         let mut bajas: Vec<String> = Vec::new();
         let mut altas: Vec<String> = Vec::new();
@@ -701,6 +723,7 @@ impl Escritor {
         }
         if ruta_cdx.is_some() {
             match Indice::abrir(&self.tabla) {
+                Err(e @ Error::ArchivoCambio { .. }) => return Err(e),
                 Err(e) => todo.push(format!("no se pudo leer el índice: {e}")),
                 Ok(None) => {}
                 Ok(Some(indice)) => {
@@ -807,6 +830,7 @@ impl Escritor {
         if !altas.is_empty() {
             self.bloqueo_altas = Some(altas.join("; "));
         }
+        Ok(())
     }
 
     fn bloqueos_dbc(

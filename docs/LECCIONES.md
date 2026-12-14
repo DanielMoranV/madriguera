@@ -680,6 +680,21 @@ diez operaciones de VFP con la tabla compartida, cada una en su copia.
   campo `D` no aparecen en los datos y no se sabe si VFP también los
   desplaza.
 
+### 32. Abrir para escribir mientras VFP escribe: reintentar, no bloquear
+
+- **Qué pasó** (pagos de aseguradoras en la copia de pruebas, 2026-12-14):
+  el worker VFP acababa de dar de alta líneas en `SC0022` y, un segundo
+  después, Madriguera abrió la tabla para escribir. Al leer el CDX para
+  saber qué tags mantener, el índice cambió a mitad de la lectura
+  (`ArchivoCambio`) y la tabla quedó como no escribible
+  (`EscrituraNoPermitida: no se pudo leer el índice`).
+- **Por qué:** abrir para escribir lee el índice sin bloqueos; si VFP lo
+  cambia a la vez, esa lectura no vale. No dice nada de la tabla, solo del
+  momento.
+- **Aplicado:** `Escritor::abrir` vuelve a abrir hasta 5 veces (aún no ha
+  escrito nada) y, si el índice sigue cambiando, devuelve `ArchivoCambio`
+  para que quien llama reintente, en vez de dar la tabla por no escribible.
+
 ## Operación
 
 ### 21. Pruebas y producción, separadas por configuración
