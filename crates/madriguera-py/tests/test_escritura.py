@@ -175,3 +175,37 @@ def test_auditoria(entorno, tmp_path):
     assert lineas[0]["tabla"] == "prueba.tipos"
     assert lineas[0]["cambios"]["NOMBRE"]["despues"] == "A"
     assert "fecha" in lineas[0]
+
+
+def test_produccion_con_permisos(tmp_path, tipos):
+    """Fuente de producción: solo las tablas y operaciones de `permisos`, y
+    la auditoría de la configuración siempre, aunque se pida otra."""
+    carpeta = tmp_path / "prod"
+    carpeta.mkdir()
+    shutil.copy(tipos, carpeta / "tipos.dbf")
+    shutil.copy(tipos.with_suffix(".fpt"), carpeta / "tipos.fpt")
+    config = tmp_path / "madriguera.toml"
+    config.write_text(
+        '[fuentes.prod]\nruta = "prod"\nmodo = "produccion"\n'
+        'auditoria = "auditoria.jsonl"\n'
+        '[fuentes.prod.permisos]\nTIPOS = ["agregar"]\n'
+    )
+    cfg = mg.Configuracion(config)
+    [fuente] = cfg.fuentes()
+    assert fuente["modo"] == "produccion"
+    assert fuente["permisos"] == {"TIPOS": ["agregar"]}
+    otra = tmp_path / "otra.jsonl"
+    with cfg.abrir_escritura("prod.tipos", auditoria=otra) as e:
+        assert "permisos" in e.escribible()["cambios"]["no"]
+        with pytest.raises(mg.EscrituraNoPermitida, match="no permite cambiar"):
+            e.cambiar(1, {"NOMBRE": "X"})
+        with pytest.raises(mg.EscrituraNoPermitida, match="no permite borrar"):
+            e.borrar(1)
+        alta = e.agregar({"NOMBRE": "NUEVO"})
+    lineas = [
+        json.loads(x) for x in (tmp_path / "auditoria.jsonl").read_text().splitlines()
+    ]
+    assert [(x["tabla"], x["operacion"], x["recno"]) for x in lineas] == [
+        ("prod.tipos", "agregar", alta["recno"])
+    ]
+    assert not otra.exists()

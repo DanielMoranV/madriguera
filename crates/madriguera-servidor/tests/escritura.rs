@@ -446,7 +446,7 @@ escribir = ["clinica"]
             sha256_hex("mdg_malo")
         ),
     );
-    assert!(e.contains("modo escritura"), "{e}");
+    assert!(e.contains("la fuente es de lectura"), "{e}");
     // Escribir en una fuente que no lee.
     let e = error_config(
         r#"auditoria = "a.jsonl""#,

@@ -15,6 +15,13 @@
 //! prueba_de = "ventas"                 # se rechaza si resuelve a la misma carpeta
 //! codepage = "cp1252"                  # para tablas sin marca de codepage
 //!
+//! [fuentes.ventas_escritura]            # escribir en producción: lista cerrada
+//! ruta = '\\servidor\datos\ventas'
+//! modo = "produccion"
+//! auditoria = "auditoria-ventas.jsonl"  # obligatoria
+//! [fuentes.ventas_escritura.permisos]
+//! pedidos = ["agregar", "cambiar"]      # tabla = operaciones permitidas
+//!
 //! [[relacion]]                          # relaciones que no están en un DBC
 //! nombre = "cliente_pedidos"
 //! padre = "ventas.clientes.ID_CLI"      # fuente.tabla.campo
@@ -26,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::auditoria::Auditoria;
 use crate::codepage::Codepage;
 use crate::dbf::{OpcionesApertura, Tabla};
 use crate::error::{Error, Resultado};
@@ -38,7 +46,50 @@ use crate::escritura::Escritor;
 pub enum Modo {
     #[default]
     Lectura,
+    /// Copia de pruebas de otra fuente (`prueba_de`): se escribe libremente,
+    /// o solo lo que diga `permisos` si se declara.
     Escritura,
+    /// Producción: solo las tablas y operaciones de `permisos`, y cada
+    /// escritura se anota en `auditoria`.
+    Produccion,
+}
+
+impl Modo {
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Modo::Lectura => "lectura",
+            Modo::Escritura => "escritura",
+            Modo::Produccion => "produccion",
+        }
+    }
+}
+
+/// Operación de escritura, tal como se nombra en `permisos`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Operacion {
+    Agregar,
+    Cambiar,
+    Borrar,
+    Recuperar,
+}
+
+impl Operacion {
+    pub const TODAS: [Operacion; 4] = [
+        Operacion::Agregar,
+        Operacion::Cambiar,
+        Operacion::Borrar,
+        Operacion::Recuperar,
+    ];
+
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Operacion::Agregar => "agregar",
+            Operacion::Cambiar => "cambiar",
+            Operacion::Borrar => "borrar",
+            Operacion::Recuperar => "recuperar",
+        }
+    }
 }
 
 /// Definición de una fuente tal como aparece en el archivo de configuración.
@@ -53,6 +104,44 @@ pub struct DefinicionFuente {
     pub prueba_de: Option<String>,
     /// Codepage para tablas sin marca en la cabecera.
     pub codepage: Option<String>,
+    /// Tablas (sin extensión) que se pueden escribir y con qué operaciones.
+    /// Obligatorio en `produccion`; opcional en `escritura`.
+    #[serde(default)]
+    pub permisos: BTreeMap<String, Vec<Operacion>>,
+    /// Archivo JSONL donde el motor anota cada escritura. Obligatorio en
+    /// `produccion`.
+    pub auditoria: Option<PathBuf>,
+}
+
+impl DefinicionFuente {
+    /// Si la fuente limita qué se escribe (`produccion`, o `permisos`
+    /// declarados).
+    pub fn restringida(&self) -> bool {
+        self.modo == Modo::Produccion || !self.permisos.is_empty()
+    }
+
+    /// Operaciones permitidas en una tabla (por nombre de archivo, con o sin
+    /// extensión, sin distinguir mayúsculas), o `None` si no figura.
+    pub fn operaciones(&self, tabla: &str) -> Option<&[Operacion]> {
+        let clave = clave_tabla(tabla);
+        self.permisos
+            .iter()
+            .find(|(t, _)| clave_tabla(t) == clave)
+            .map(|(_, ops)| ops.as_slice())
+    }
+}
+
+/// Nombre de tabla para comparar: sin carpeta ni `.dbf`, en minúsculas.
+fn clave_tabla(tabla: &str) -> String {
+    let nombre = Path::new(tabla)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| tabla.to_string())
+        .to_ascii_lowercase();
+    nombre
+        .strip_suffix(".dbf")
+        .map(str::to_string)
+        .unwrap_or(nombre)
 }
 
 /// Relación declarada en la configuración (`[[relacion]]`): para las que no
@@ -105,6 +194,9 @@ impl Configuracion {
             if def.ruta.is_relative() {
                 def.ruta = base.join(&def.ruta);
             }
+            if let Some(a) = def.auditoria.as_mut().filter(|a| a.is_relative()) {
+                *a = base.join(&*a);
+            }
         }
         cfg.validar()?;
         Ok(cfg)
@@ -134,6 +226,66 @@ impl Configuracion {
             }
             if let Some(cp) = &def.codepage {
                 cp.parse::<Codepage>()?;
+            }
+            match def.modo {
+                Modo::Lectura if !def.permisos.is_empty() || def.auditoria.is_some() => {
+                    return Err(Error::Configuracion(format!(
+                        "la fuente {nombre} es de lectura: permisos y auditoria solo \
+                         tienen sentido en modo escritura o produccion"
+                    )));
+                }
+                Modo::Produccion => {
+                    if def.prueba_de.is_some() {
+                        return Err(Error::Configuracion(format!(
+                            "la fuente {nombre} es de producción: no puede ser prueba_de \
+                             otra (las copias de pruebas usan modo = \"escritura\")"
+                        )));
+                    }
+                    if def.permisos.is_empty() {
+                        return Err(Error::Configuracion(format!(
+                            "la fuente de producción {nombre} no declara permisos: \
+                             hay que listar cada tabla con sus operaciones"
+                        )));
+                    }
+                    if def.auditoria.is_none() {
+                        return Err(Error::Configuracion(format!(
+                            "la fuente de producción {nombre} no declara auditoria: \
+                             toda escritura en producción se anota"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+            for (tabla, ops) in &def.permisos {
+                if ops.is_empty() {
+                    return Err(Error::Configuracion(format!(
+                        "la fuente {nombre}: la tabla {tabla} no tiene operaciones; \
+                         quitarla de permisos si no se escribe"
+                    )));
+                }
+                if def
+                    .permisos
+                    .keys()
+                    .filter(|t| clave_tabla(t) == clave_tabla(tabla))
+                    .count()
+                    > 1
+                {
+                    return Err(Error::Configuracion(format!(
+                        "la fuente {nombre}: la tabla {tabla} está dos veces en permisos"
+                    )));
+                }
+            }
+            if def.modo == Modo::Escritura {
+                if let Some((otra, _)) = self
+                    .fuentes
+                    .iter()
+                    .find(|(_, d)| d.modo == Modo::Produccion && misma_carpeta(&def.ruta, &d.ruta))
+                {
+                    return Err(Error::Configuracion(format!(
+                        "la fuente de pruebas {nombre} apunta a la misma carpeta que la \
+                         de producción {otra}"
+                    )));
+                }
             }
             if def.modo == Modo::Escritura && def.prueba_de.is_none() {
                 return Err(Error::Configuracion(format!(
@@ -289,23 +441,65 @@ impl Fuente<'_> {
         Tabla::abrir_con(self.ruta_tabla(tabla)?, self.opciones())
     }
 
-    /// Abre una tabla para escribir. Solo en fuentes con `modo = "escritura"`,
-    /// que la validación de la configuración obliga a ser copias de pruebas.
+    /// Abre una tabla para escribir:
+    ///
+    /// - en una copia de pruebas (`modo = "escritura"` con `prueba_de`);
+    /// - en una fuente de producción (`modo = "produccion"`), solo si la
+    ///   tabla está en `permisos`.
+    ///
+    /// Si la fuente declara `permisos`, las operaciones que no figuren (y las
+    /// cascadas del RI hacia tablas sin ese permiso) quedan bloqueadas. Si
+    /// declara `auditoria`, el escritor anota en ella cada escritura hecha.
     pub fn abrir_escritura(&self, tabla: &str) -> Resultado<Escritor> {
-        if self.def.modo != Modo::Escritura {
-            return Err(Error::Configuracion(format!(
-                "la fuente {} es de solo lectura; para escribir, declararla con \
-                 modo = \"escritura\" y prueba_de",
-                self.nombre
-            )));
+        match self.def.modo {
+            Modo::Lectura => {
+                return Err(Error::Configuracion(format!(
+                    "la fuente {} es de solo lectura; para escribir, declararla con \
+                     modo = \"escritura\" y prueba_de (copia de pruebas) o \
+                     modo = \"produccion\" con permisos",
+                    self.nombre
+                )));
+            }
+            Modo::Escritura if self.def.prueba_de.is_none() => {
+                return Err(Error::Configuracion(format!(
+                    "la fuente {} no declara prueba_de",
+                    self.nombre
+                )));
+            }
+            Modo::Produccion if self.def.auditoria.is_none() => {
+                return Err(Error::Configuracion(format!(
+                    "la fuente de producción {} no declara auditoria",
+                    self.nombre
+                )));
+            }
+            _ => {}
         }
-        if self.def.prueba_de.is_none() {
-            return Err(Error::Configuracion(format!(
-                "la fuente {} no declara prueba_de",
-                self.nombre
-            )));
+        let ruta = self.ruta_tabla(tabla)?;
+        let mut e = if self.def.restringida() {
+            let Some(ops) = self.def.operaciones(&ruta.to_string_lossy()) else {
+                return Err(Error::EscrituraNoPermitida {
+                    tabla: ruta.clone(),
+                    motivo: format!(
+                        "la tabla no está en los permisos de la fuente {} ({})",
+                        self.nombre,
+                        self.def.modo.nombre()
+                    ),
+                });
+            };
+            let mut e = Escritor::abrir(&ruta, self.opciones())?;
+            let def = self.def;
+            e.restringir(self.nombre, ops, |hija, op| {
+                def.operaciones(&hija.to_string_lossy())
+                    .is_some_and(|o| o.contains(&op))
+            });
+            e
+        } else {
+            Escritor::abrir(&ruta, self.opciones())?
+        };
+        if let Some(a) = &self.def.auditoria {
+            e.auditar_en(Auditoria::nueva(a), format!("{}.{}", self.nombre, tabla));
         }
-        Escritor::abrir(&self.ruta_tabla(tabla)?, self.opciones())
+        Ok(e)
     }
 }
 

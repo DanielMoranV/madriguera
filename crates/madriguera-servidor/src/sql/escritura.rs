@@ -715,6 +715,7 @@ fn aplicar(
         .as_ref()
         .ok_or_else(|| ErrorApi::interno("escritura sin auditoría configurada"))?;
     let mut e: Escritor = estado.fuentes.fuente(fuente)?.abrir_escritura(nombre)?;
+    e.identificar_cliente(cliente.nombre.clone());
     let calificado = format!("{fuente}.{nombre}");
     // (número de registro, valores adaptados)
     let mut preparadas: Vec<(u32, Vec<(String, Valor)>)> = Vec::with_capacity(filas.len());

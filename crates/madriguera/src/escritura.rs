@@ -40,6 +40,7 @@ use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDate};
 
+use crate::auditoria::Auditoria;
 use crate::bloqueo::{self, Bloqueos, Pedido};
 use crate::cdx::escritura::{EditorCdx, TagEditable};
 use crate::codepage::Codepage;
@@ -172,6 +173,12 @@ pub struct Escritor {
     cdx: Option<CdxEscribible>,
     /// Cuánto esperar a que otro suelte un bloqueo antes de rendirse.
     espera_bloqueo: Duration,
+    /// Auditoría de la fuente (`auditoria` en la configuración) y nombre
+    /// `fuente.tabla` con el que se anota: el escritor anota él mismo cada
+    /// escritura hecha, sin que la superficie pueda saltárselo.
+    auditoria: Option<(Auditoria, String)>,
+    /// Quién escribe, para la auditoría (el cliente del servidor).
+    cliente: Option<String>,
 }
 
 /// Opción de tag candidato (`INDEX ON … CANDIDATE`): claves sin repetir.
@@ -267,6 +274,8 @@ impl Escritor {
             motivo_memo,
             cdx: None,
             espera_bloqueo: bloqueo::ESPERA_POR_OMISION,
+            auditoria: None,
+            cliente: None,
         };
         e.calcular_bloqueos();
         Ok(e)
@@ -274,6 +283,124 @@ impl Escritor {
 
     pub fn tabla(&self) -> &Tabla {
         &self.tabla
+    }
+
+    /// Limita lo que se puede escribir a las operaciones `permitidas` de la
+    /// fuente (`permisos` en la configuración). Lo no permitido queda como
+    /// un bloqueo más, que se rechaza antes de bloquear nada y que
+    /// `escribible` muestra. Las cascadas del RI hacia tablas sin el permiso
+    /// correspondiente (`hija_permitida`, por la ruta de la hija) también se
+    /// bloquean: una escritura nunca toca una tabla que no esté en la lista.
+    pub(crate) fn restringir(
+        &mut self,
+        fuente: &str,
+        permitidas: &[crate::fuentes::Operacion],
+        hija_permitida: impl Fn(&std::path::Path, crate::fuentes::Operacion) -> bool,
+    ) {
+        use crate::fuentes::Operacion;
+        fn sumar(bloqueo: &mut Option<String>, motivo: String) {
+            *bloqueo = Some(match bloqueo.take() {
+                Some(m) => format!("{motivo}; {m}"),
+                None => motivo,
+            });
+        }
+        let no = |op: Operacion| {
+            format!(
+                "la fuente {fuente} no permite {} en esta tabla (permisos)",
+                op.nombre()
+            )
+        };
+        if !permitidas.contains(&Operacion::Agregar) {
+            sumar(&mut self.bloqueo_altas, no(Operacion::Agregar));
+        }
+        if !permitidas.contains(&Operacion::Cambiar) {
+            sumar(&mut self.bloqueo_cambios, no(Operacion::Cambiar));
+        }
+        if !permitidas.contains(&Operacion::Borrar) {
+            sumar(&mut self.bloqueo_borrar, no(Operacion::Borrar));
+        }
+        if !permitidas.contains(&Operacion::Recuperar) {
+            sumar(&mut self.bloqueo_recall, no(Operacion::Recuperar));
+        }
+        for (c, ruta) in &self.cascada_bajas {
+            if !hija_permitida(ruta, Operacion::Borrar) {
+                sumar(
+                    &mut self.bloqueo_borrar,
+                    format!(
+                        "el RI daría de baja en cascada en {}, que la fuente {fuente} no \
+                         permite borrar",
+                        c.hija
+                    ),
+                );
+            }
+        }
+        // Una cascada de update solo se dispara al cambiar la clave: se
+        // bloquean los campos de la clave del padre.
+        let campos: Vec<String> = self
+            .tabla
+            .esquema()
+            .campos()
+            .iter()
+            .map(|c| c.nombre.to_ascii_uppercase())
+            .collect();
+        for (c, ruta) in &self.cascada_cambios {
+            if hija_permitida(ruta, Operacion::Cambiar) {
+                continue;
+            }
+            let expr = c.expr_padre.to_ascii_uppercase();
+            let mut en_clave: Vec<&String> = expr
+                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .filter_map(|p| campos.iter().find(|c| *c == p))
+                .collect();
+            en_clave.dedup();
+            if en_clave.is_empty() {
+                sumar(
+                    &mut self.bloqueo_cambios,
+                    format!(
+                        "el RI propagaría la clave a {}, que la fuente {fuente} no permite \
+                         cambiar",
+                        c.hija
+                    ),
+                );
+            }
+            for campo in en_clave {
+                self.bloqueo_campos.entry(campo.clone()).or_insert_with(|| {
+                    format!(
+                        "el RI propagaría el cambio a {}, que la fuente {fuente} no permite \
+                         cambiar",
+                        c.hija
+                    )
+                });
+            }
+        }
+    }
+
+    /// Anota en `auditoria`, como `nombre`, cada escritura hecha por este
+    /// escritor.
+    pub(crate) fn auditar_en(&mut self, auditoria: Auditoria, nombre: String) {
+        self.auditoria = Some((auditoria, nombre));
+    }
+
+    /// Si el propio escritor anota sus escrituras (la fuente declara
+    /// `auditoria`). Las superficies no anotan otra vez en ese caso.
+    pub fn audita(&self) -> Option<&std::path::Path> {
+        self.auditoria.as_ref().map(|(a, _)| a.ruta())
+    }
+
+    /// Quién escribe, para la auditoría de la fuente.
+    pub fn identificar_cliente(&mut self, cliente: impl Into<String>) {
+        self.cliente = Some(cliente.into());
+    }
+
+    fn anotar(
+        &self,
+        informe: impl FnOnce(&str) -> serde_json::Value,
+        escrito: bool,
+    ) -> Resultado<()> {
+        if let (true, Some((a, nombre))) = (escrito, &self.auditoria) {
+            a.anotar(&informe(nombre), self.cliente.as_deref())?;
+        }
+        Ok(())
     }
 
     /// Cuánto esperar a que FoxPro (u otro proceso) suelte un bloqueo antes
@@ -882,6 +1009,18 @@ impl Escritor {
         esperado: Option<&Registro>,
         ejecucion: Ejecucion,
     ) -> Resultado<Cambio> {
+        let c = self.cambiar_sin_anotar(numero, campos, esperado, ejecucion)?;
+        self.anotar(|t| c.informe(t, "cambiar", true), c.escrito)?;
+        Ok(c)
+    }
+
+    fn cambiar_sin_anotar(
+        &mut self,
+        numero: u32,
+        campos: &[(&str, Valor)],
+        esperado: Option<&Registro>,
+        ejecucion: Ejecucion,
+    ) -> Resultado<Cambio> {
         if let Some(m) = &self.bloqueo_cambios {
             return Err(self.no_permitida(m.clone()));
         }
@@ -1457,6 +1596,16 @@ impl Escritor {
     /// CDX. Si algo falla antes de la cabecera, el registro queda fuera de la
     /// tabla y la siguiente alta lo sobrescribe.
     pub fn agregar(&mut self, campos: &[(&str, Valor)], ejecucion: Ejecucion) -> Resultado<Alta> {
+        let a = self.agregar_sin_anotar(campos, ejecucion)?;
+        self.anotar(|t| a.informe(t, true), a.escrito)?;
+        Ok(a)
+    }
+
+    fn agregar_sin_anotar(
+        &mut self,
+        campos: &[(&str, Valor)],
+        ejecucion: Ejecucion,
+    ) -> Resultado<Alta> {
         if let Some(m) = &self.bloqueo_altas {
             return Err(self.no_permitida(m.clone()));
         }
@@ -1665,11 +1814,13 @@ impl Escritor {
         esperado: Option<&Registro>,
         ejecucion: Ejecucion,
     ) -> Resultado<Cambio> {
-        if self.cascada_bajas.is_empty() {
-            self.marcar(numero, BANDERA_BORRADO, esperado, ejecucion)
+        let c = if self.cascada_bajas.is_empty() {
+            self.marcar(numero, BANDERA_BORRADO, esperado, ejecucion)?
         } else {
-            self.borrar_en_cascada(numero, esperado, ejecucion)
-        }
+            self.borrar_en_cascada(numero, esperado, ejecucion)?
+        };
+        self.anotar(|t| c.informe(t, "borrar", true), c.escrito)?;
+        Ok(c)
     }
 
     /// `DELETE` con el trigger de integridad referencial del asistente de VFP
@@ -1835,7 +1986,9 @@ impl Escritor {
         esperado: Option<&Registro>,
         ejecucion: Ejecucion,
     ) -> Resultado<Cambio> {
-        self.marcar(numero, BANDERA_ACTIVO, esperado, ejecucion)
+        let c = self.marcar(numero, BANDERA_ACTIVO, esperado, ejecucion)?;
+        self.anotar(|t| c.informe(t, "recuperar", true), c.escrito)?;
+        Ok(c)
     }
 
     fn marcar(

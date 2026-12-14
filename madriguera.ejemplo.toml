@@ -6,12 +6,23 @@
 ruta = '\\servidor\datos\ventas'      # Windows: ruta UNC o unidad mapeada
 # ruta = "/mnt/datos/ventas"           # Linux: montaje CIFS
 
-# Copia de pruebas: la única que puede tener modo escritura.
-# Se rechaza si resuelve a la misma carpeta que su fuente de producción.
+# Copia de pruebas: se escribe libremente (o solo lo de permisos, si se
+# declaran). Se rechaza si resuelve a la misma carpeta que su producción.
 [fuentes.ventas_prueba]
 ruta = "/mnt/datos/pruebas/ventas"
 modo = "escritura"
 prueba_de = "ventas"
+
+# Escritura en producción: solo las tablas y operaciones listadas
+# (agregar, cambiar, borrar, recuperar); lo demás, y las cascadas del RI
+# hacia tablas sin permiso, se rechaza. Cada escritura se anota en auditoria.
+# Puede apuntar a la misma carpeta que la fuente de lectura.
+# [fuentes.ventas_escritura]
+# ruta = '\\servidor\datos\ventas'
+# modo = "produccion"
+# auditoria = "auditoria-ventas.jsonl"
+# [fuentes.ventas_escritura.permisos]
+# pedidos = ["agregar", "cambiar"]
 
 # Otra base independiente. La codepage se usa solo para tablas sin marca.
 [fuentes.inventario]

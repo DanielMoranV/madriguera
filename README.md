@@ -16,8 +16,9 @@ convivir con FoxPro en vivo, índices CDX mantenidos (también descendentes,
 `FOR` y `UNIQUE`) e integridad referencial del DBC en cascada. Desde la CLI,
 Python, la API HTTP y SQL por el protocolo PostgreSQL. En las 248 tablas de
 pruebas, solo los autoincrementales (que VFP tampoco deja cambiar) y una tabla
-con un tag roto quedan fuera. **No escribe en producción**: es una decisión
-pendiente, no un límite técnico. Lo que falta está en
+con un tag roto quedan fuera. **En producción solo escribe lo que se declara**:
+una fuente con `modo = "produccion"` lista cada tabla con sus operaciones
+permitidas y anota cada escritura en su auditoría. Lo que falta está en
 [docs/DISENO.md](docs/DISENO.md#pendiente). En Linux, la carpeta de red tiene
 que estar montada con `cache=none`.
 
@@ -144,10 +145,15 @@ cuya clave no tiene padre. Una relación declarada sobre la fuente de
 producción vale también desde su copia de pruebas, y entonces lee las copias
 de pruebas de los dos lados.
 
-### Escritura en fuentes de pruebas
+### Escritura
 
-Solo en fuentes con `modo = "escritura"` y `prueba_de` (ver
-`madriguera.ejemplo.toml`). Primero, qué se puede escribir en una tabla:
+En fuentes con `modo = "escritura"` y `prueba_de` (copias de pruebas) o con
+`modo = "produccion"`. Una fuente de producción tiene que declarar `permisos`
+(cada tabla con sus operaciones: `agregar`, `cambiar`, `borrar`,
+`recuperar`) y `auditoria`. Todo lo demás se rechaza antes de escribir,
+también las cascadas del RI hacia tablas sin permiso. Cada escritura se anota
+en la auditoría de la fuente, se pida o no. Ver `madriguera.ejemplo.toml`.
+Primero, qué se puede escribir en una tabla:
 
 ```bash
 ./target/release/madriguera escribible ventas_prueba.clientes
@@ -300,7 +306,8 @@ with madriguera.abrir("/datos/clientes.dbf") as t:
 cfg = madriguera.Configuracion("madriguera.toml")
 facturas = cfg.abrir("sisclin.facturas")
 
-# Escritura, solo en fuentes de pruebas (modo = "escritura" y prueba_de):
+# Escritura en fuentes de pruebas (modo = "escritura" y prueba_de) o de
+# producción (modo = "produccion", solo lo que diga permisos):
 with cfg.abrir_escritura("pruebas.clientes", auditoria="auditoria.jsonl") as e:
     print(e.escribible())  # qué campos y operaciones se pueden usar
     r = e.cambiar(12, {"TELEFONO": "600123123", "SALDO": Decimal("10.50")},

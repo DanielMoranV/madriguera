@@ -13,13 +13,15 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use crate::valores::{json_a_py, valor_a_py, valor_para_escribir};
 use crate::{configuracion, error_py, AlPy, MadrigueraError};
 
-/// Abre `fuente.tabla` para escribir. La fuente tiene que estar en modo
-/// `escritura` y ser copia de pruebas de otra (`prueba_de`); nunca se abre
-/// una ruta suelta.
+/// Abre `fuente.tabla` para escribir. La fuente tiene que ser una copia de
+/// pruebas (`modo = "escritura"` y `prueba_de`) o de producción
+/// (`modo = "produccion"`), y en ese caso solo se permite lo que diga
+/// `permisos`. Nunca se abre una ruta suelta.
 ///
 /// - `espera_bloqueo`: segundos que se espera a que otro usuario suelte un
 ///   bloqueo antes de lanzar `Bloqueado`.
-/// - `auditoria`: archivo JSONL donde se anota cada escritura hecha.
+/// - `auditoria`: archivo JSONL donde se anota cada escritura hecha. Si la
+///   fuente declara su propia `auditoria`, se usa esa y este se ignora.
 #[pyfunction]
 #[pyo3(signature = (tabla, *, config=None, espera_bloqueo=3.0, auditoria=None))]
 pub fn abrir_escritura(
@@ -49,10 +51,16 @@ pub(crate) fn abrir_en(
         .map_err(|_| PyValueError::new_err("espera_bloqueo debe ser un número de segundos >= 0"))?;
     let mut e = py.detach(|| cfg.abrir_escritura(tabla)).py_err()?;
     e.esperar_bloqueos(espera);
+    // Si la fuente declara auditoría, el escritor ya anota cada escritura.
+    let auditoria = if e.audita().is_some() {
+        None
+    } else {
+        auditoria.map(Auditoria::nueva)
+    };
     Ok(PyEscritor {
         nombre: tabla.to_string(),
         escritor: Mutex::new(Some(e)),
-        auditoria: auditoria.map(Auditoria::nueva),
+        auditoria,
     })
 }
 

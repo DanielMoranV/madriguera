@@ -380,8 +380,17 @@ impl PyConfiguracion {
             let d = PyDict::new(py);
             d.set_item("nombre", f.nombre)?;
             d.set_item("ruta", f.carpeta().display().to_string())?;
-            d.set_item("modo", format!("{:?}", f.def.modo).to_lowercase())?;
+            d.set_item("modo", f.def.modo.nombre())?;
             d.set_item("prueba_de", f.def.prueba_de.as_deref())?;
+            let permisos = PyDict::new(py);
+            for (t, ops) in &f.def.permisos {
+                permisos.set_item(t, ops.iter().map(|o| o.nombre()).collect::<Vec<_>>())?;
+            }
+            d.set_item("permisos", permisos)?;
+            d.set_item(
+                "auditoria",
+                f.def.auditoria.as_ref().map(|a| a.display().to_string()),
+            )?;
             lista.append(d)?;
         }
         Ok(lista)

@@ -822,7 +822,7 @@ fn escribir(
     let informe = cambio.informe(tabla, op.nombre(), aplicar.aplicar);
     println!("{}", serde_json::to_string_pretty(&informe)?);
 
-    auditar(&informe, cambio.escrito, aplicar, ruta_config)
+    auditar(&informe, cambio.escrito, aplicar, ruta_config, e.audita())
 }
 
 /// Añade la línea de auditoría de una escritura hecha, o dice que no se
@@ -832,8 +832,12 @@ fn auditar(
     escrito: bool,
     aplicar: &Aplicar,
     ruta_config: Option<&Path>,
+    de_la_fuente: Option<&Path>,
 ) -> Res<()> {
-    if escrito {
+    if let (true, Some(ruta)) = (escrito, de_la_fuente) {
+        // La fuente declara su auditoría y el escritor ya anotó.
+        eprintln!("escrito; auditoría en {}", ruta.display());
+    } else if escrito {
         let ruta = match &aplicar.auditoria {
             Some(r) => r.clone(),
             None => ruta_config
@@ -885,7 +889,7 @@ fn agregar(
     let alta = e.agregar(&pares, ejecucion)?;
     let informe = alta.informe(tabla, aplicar.aplicar);
     println!("{}", serde_json::to_string_pretty(&informe)?);
-    auditar(&informe, alta.escrito, aplicar, ruta_config)
+    auditar(&informe, alta.escrito, aplicar, ruta_config, e.audita())
 }
 
 fn cargar_config(explicita: Option<&Path>) -> Res<Option<Configuracion>> {
@@ -1462,18 +1466,22 @@ fn validar_relaciones(cfg: &Configuracion, fuente: &str, relacion: Option<&str>)
 fn listar_fuentes(cfg: &Configuracion, con_tablas: bool) -> Res<()> {
     let mut s = io::stdout().lock();
     for f in cfg.fuentes() {
-        let prueba = f
+        let mut prueba = f
             .def
             .prueba_de
             .as_deref()
             .map(|p| format!(", pruebas de {p}"))
             .unwrap_or_default();
+        for (t, ops) in &f.def.permisos {
+            let ops: Vec<&str> = ops.iter().map(|o| o.nombre()).collect();
+            prueba.push_str(&format!(", {t}: {}", ops.join("/")));
+        }
         writeln!(
             s,
-            "{}  {}  ({:?}{prueba})",
+            "{}  {}  ({}{prueba})",
             f.nombre,
             f.carpeta().display(),
-            f.def.modo
+            f.def.modo.nombre()
         )?;
         if con_tablas {
             match f.tablas() {

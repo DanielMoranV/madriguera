@@ -69,10 +69,11 @@ Los clientes ya no necesitan acceso a la carpeta.
 - **TLS**: muy recomendable fuera de `127.0.0.1`, porque son datos clínicos. Sirve un
   certificado de la CA interna o uno autofirmado distribuido a los clientes.
   `comprobar` y el arranque avisan si se escucha en la red sin TLS.
-- **Escritura solo en fuentes de pruebas y por cliente**: un cliente escribe
-  únicamente en las fuentes de su lista `escribir`, que tienen que estar en
-  `modo = "escritura"` (copias de pruebas, con `prueba_de`). El servidor no
-  arranca si no es así. Cada escritura se anota en `auditoria` con el
+- **Escritura por cliente y por tabla**: un cliente escribe únicamente en
+  las fuentes de su lista `escribir`, que tienen que estar en
+  `modo = "escritura"` (copias de pruebas, con `prueba_de`) o en
+  `modo = "produccion"`. En una de producción solo se pueden usar las tablas
+  y operaciones de sus `permisos`. El servidor no arranca si no es así. Cada escritura se anota en `auditoria` con el
   cliente. Ver [Escritura](#escritura).
 - **Registro**: una línea por petición (en stderr o en el archivo de
   `registro`) con cliente, ruta, código y tiempo. No se registran los parámetros de búsqueda, porque pueden contener
@@ -261,7 +262,9 @@ Sin `relacion`, hay un grupo por cada relación en la que la tabla es padre
 
 ### Escritura
 
-Solo para clientes con la fuente en `escribir`, y solo en fuentes de pruebas:
+Solo para clientes con la fuente en `escribir`, en fuentes de pruebas o en
+fuentes de producción con `permisos`. Estas, además, anotan cada escritura en
+su propia `auditoria`, con el cliente:
 
 ```toml
 [fuentes.sisclin]

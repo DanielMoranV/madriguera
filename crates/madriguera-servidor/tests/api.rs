@@ -195,7 +195,7 @@ async fn autenticacion_y_permisos() {
     assert_eq!(e, StatusCode::OK);
     assert_eq!(
         v["fuentes"],
-        json!([{"nombre": "clinica", "modo": "lectura", "prueba_de": null}])
+        json!([{"nombre": "clinica", "modo": "lectura", "prueba_de": null, "permisos": {}}])
     );
 
     let (e, v) = p.pedir("GET", T, Some(TOKEN_LAB), None).await;

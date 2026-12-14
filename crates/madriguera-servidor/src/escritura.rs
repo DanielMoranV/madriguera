@@ -194,6 +194,7 @@ pub(crate) async fn agregar(
     let f = fuente.clone();
     estado
         .con_escritor(&fuente, &tabla, move |estado, e| {
+            e.identificar_cliente(cliente.nombre.clone());
             let v = Vista::nueva(&cliente, &f, e.tabla());
             let pares = valores(e, &v, &c.valores)?;
             let alta = e.agregar(&como_ref(&pares), ejecucion(c.simular))?;
@@ -240,6 +241,7 @@ async fn modificar(
     let f = fuente.clone();
     estado
         .con_escritor(&fuente, &tabla, move |estado, e| {
+            e.identificar_cliente(cliente.nombre.clone());
             let v = Vista::nueva(&cliente, &f, e.tabla());
             let r = (|| {
                 let pares = valores(e, &v, &nuevos)?;

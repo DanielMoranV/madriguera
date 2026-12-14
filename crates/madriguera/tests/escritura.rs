@@ -2168,3 +2168,213 @@ fn cascada_de_update_todo_o_nada() {
         .cambiar(1, &[("NOMBRE", Valor::Nulo)], None, Ejecucion::Aplicar)
         .is_err());
 }
+
+// --- Producción: permisos por tabla y operación, auditoría obligatoria ---
+
+/// Configuración con una sola fuente de producción sobre la carpeta de
+/// pruebas del entorno, con `permisos` dados en TOML.
+fn produccion(e: &Entorno, permisos: &str) -> Configuracion {
+    let toml = format!(
+        "[fuentes.prod]\nruta = \"prueba\"\nmodo = \"produccion\"\n\
+         auditoria = \"auditoria.jsonl\"\n[fuentes.prod.permisos]\n{permisos}\n"
+    );
+    Configuracion::desde_toml(&toml, e.dir.path()).unwrap()
+}
+
+fn error_config(toml: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("a")).unwrap();
+    std::fs::create_dir(dir.path().join("b")).unwrap();
+    match Configuracion::desde_toml(toml, dir.path()) {
+        Err(Error::Configuracion(m)) => m,
+        otro => panic!("se esperaba un error de configuración: {otro:?}"),
+    }
+}
+
+fn lineas_auditoria(e: &Entorno) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(e.dir.path().join("auditoria.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn produccion_exige_permisos_y_auditoria() {
+    let m = error_config("[fuentes.p]\nruta = \"a\"\nmodo = \"produccion\"\nauditoria = \"x\"\n");
+    assert!(m.contains("no declara permisos"), "{m}");
+    let m = error_config(
+        "[fuentes.p]\nruta = \"a\"\nmodo = \"produccion\"\n[fuentes.p.permisos]\nt = [\"agregar\"]\n",
+    );
+    assert!(m.contains("no declara auditoria"), "{m}");
+    let m = error_config(
+        "[fuentes.p]\nruta = \"a\"\nmodo = \"produccion\"\nauditoria = \"x\"\n\
+         [fuentes.p.permisos]\nt = []\n",
+    );
+    assert!(m.contains("no tiene operaciones"), "{m}");
+    let m = error_config(
+        "[fuentes.p]\nruta = \"a\"\nmodo = \"produccion\"\nauditoria = \"x\"\n\
+         [fuentes.p.permisos]\nt = [\"pack\"]\n",
+    );
+    assert!(m.contains("pack"), "{m}");
+    let m = error_config(
+        "[fuentes.p]\nruta = \"a\"\nmodo = \"produccion\"\nauditoria = \"x\"\n\
+         [fuentes.p.permisos]\nt = [\"agregar\"]\n'T.DBF' = [\"cambiar\"]\n",
+    );
+    assert!(m.contains("dos veces"), "{m}");
+    let m = error_config("[fuentes.l]\nruta = \"a\"\n[fuentes.l.permisos]\nt = [\"agregar\"]\n");
+    assert!(m.contains("es de lectura"), "{m}");
+    // Una copia de pruebas no puede ser la carpeta de producción.
+    let m = error_config(
+        "[fuentes.p]\nruta = \"a\"\nmodo = \"produccion\"\nauditoria = \"x\"\n\
+         [fuentes.p.permisos]\nt = [\"agregar\"]\n\
+         [fuentes.o]\nruta = \"b\"\n\
+         [fuentes.q]\nruta = \"a\"\nmodo = \"escritura\"\nprueba_de = \"o\"\n",
+    );
+    assert!(m.contains("misma carpeta que la de producción p"), "{m}");
+}
+
+#[test]
+fn produccion_rechaza_tablas_fuera_de_los_permisos() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let antes = std::fs::read(&ruta).unwrap();
+    let cfg = produccion(&e, "otra = [\"agregar\"]");
+    match cfg.abrir_escritura("prod.docs") {
+        Err(Error::EscrituraNoPermitida { motivo, .. }) => {
+            assert!(motivo.contains("no está en los permisos"), "{motivo}")
+        }
+        otro => panic!("{otro:?}"),
+    }
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+    assert!(lineas_auditoria(&e).is_empty());
+}
+
+#[test]
+fn produccion_solo_las_operaciones_permitidas_y_todo_se_anota() {
+    let e = Entorno::nuevo();
+    let ruta = tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    // Nombre de tabla sin distinguir mayúsculas ni extensión.
+    let cfg = produccion(&e, "'DOCS.DBF' = [\"agregar\", \"cambiar\"]");
+    let mut w = cfg.abrir_escritura("prod.docs").unwrap();
+    assert_eq!(
+        w.audita(),
+        Some(e.dir.path().join("auditoria.jsonl").as_path())
+    );
+    assert!(w.bloqueo_altas().is_none() && w.bloqueo_cambios().is_none());
+    let antes = std::fs::read(&ruta).unwrap();
+    for m in [
+        sin_permiso(w.borrar(1, None, Ejecucion::Aplicar)),
+        sin_permiso(w.recuperar(3, None, Ejecucion::Aplicar)),
+    ] {
+        assert!(m.contains("la fuente prod no permite"), "{m}");
+    }
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+    let escribible = w.escribible();
+    assert!(escribible["bajas"]["no"]
+        .as_str()
+        .unwrap()
+        .contains("permisos"));
+
+    // Simular no escribe ni anota.
+    w.cambiar(1, &[("IMPORTE", numero("7"))], None, Ejecucion::Simular)
+        .unwrap();
+    assert!(lineas_auditoria(&e).is_empty());
+
+    w.identificar_cliente("devoluciones");
+    w.cambiar(1, &[("IMPORTE", numero("7"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    let alta = w
+        .agregar(&[("NUM_DOC", texto("D00006"))], Ejecucion::Aplicar)
+        .unwrap();
+    // Sin cambios: no se escribe ni se anota.
+    let c = w
+        .cambiar(1, &[("IMPORTE", numero("7"))], None, Ejecucion::Aplicar)
+        .unwrap();
+    assert!(!c.escrito);
+
+    let l = lineas_auditoria(&e);
+    assert_eq!(l.len(), 2, "{l:?}");
+    assert_eq!(l[0]["tabla"], "prod.docs");
+    assert_eq!(l[0]["operacion"], "cambiar");
+    assert_eq!(l[0]["cliente"], "devoluciones");
+    assert_eq!(l[0]["cambios"]["IMPORTE"]["despues"], "7");
+    assert_eq!(l[1]["operacion"], "agregar");
+    assert_eq!(l[1]["recno"], alta.numero);
+}
+
+#[test]
+fn produccion_sin_altas_ni_cambios() {
+    let e = Entorno::nuevo();
+    tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let cfg = produccion(&e, "docs = [\"borrar\"]");
+    let mut w = cfg.abrir_escritura("prod.docs").unwrap();
+    sin_permiso_alta(w.agregar(&[("NUM_DOC", texto("D00009"))], Ejecucion::Aplicar));
+    sin_permiso(w.cambiar(1, &[("IMPORTE", numero("1"))], None, Ejecucion::Aplicar));
+    assert!(w.borrar(1, None, Ejecucion::Aplicar).unwrap().escrito);
+    assert_eq!(lineas_auditoria(&e)[0]["operacion"], "borrar");
+}
+
+#[test]
+fn produccion_no_sigue_cascadas_hacia_tablas_sin_permiso() {
+    let (e, hijo) = entorno_cascada(&[], "NOMBRE");
+    let antes = std::fs::read(&hijo).unwrap();
+    let cfg = produccion(&e, "docs = [\"borrar\"]");
+    let mut w = cfg.abrir_escritura("prod.docs").unwrap();
+    let m = sin_permiso(w.borrar(1, None, Ejecucion::Aplicar));
+    assert!(m.contains("daría de baja en cascada en hijo"), "{m}");
+    assert_eq!(std::fs::read(&hijo).unwrap(), antes);
+
+    // Con el permiso en la hija, la cascada se sigue.
+    let cfg = produccion(&e, "docs = [\"borrar\"]\nhijo = [\"borrar\"]");
+    let mut w = cfg.abrir_escritura("prod.docs").unwrap();
+    let c = w.borrar(1, None, Ejecucion::Aplicar).unwrap();
+    assert_eq!(c.cascada.len(), 2);
+    assert_eq!(lineas_auditoria(&e)[0]["cascada"][1]["recno"], 4);
+}
+
+#[test]
+fn produccion_bloquea_la_clave_si_la_cascada_de_update_no_tiene_permiso() {
+    let (e, _docs, _hijo) = entorno_update(|d| tabla_hija(d, "NOMBRE"));
+    let cfg = produccion(&e, "docs = [\"cambiar\"]");
+    let mut w = cfg.abrir_escritura("prod.docs").unwrap();
+    let m = w
+        .campos_bloqueados()
+        .get("NOMBRE")
+        .cloned()
+        .unwrap_or_default();
+    assert!(m.contains("propagaría el cambio a hijo"), "{m}");
+    assert!(!w.campos_bloqueados().contains_key("IMPORTE"));
+    assert!(w
+        .cambiar(1, &[("NOMBRE", texto("EVA"))], None, Ejecucion::Aplicar)
+        .is_err());
+    assert!(
+        w.cambiar(1, &[("IMPORTE", numero("3"))], None, Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+
+    let cfg = produccion(&e, "docs = [\"cambiar\"]\nhijo = [\"cambiar\"]");
+    let w = cfg.abrir_escritura("prod.docs").unwrap();
+    assert!(!w.campos_bloqueados().contains_key("NOMBRE"));
+}
+
+#[test]
+fn copia_de_pruebas_con_permisos_se_limita_igual() {
+    let e = Entorno::nuevo();
+    tabla_con_indice(&e.carpeta(), vec![tag_doc()]);
+    let toml = "[fuentes.prod]\nruta = \"prod\"\n\
+                [fuentes.prueba]\nruta = \"prueba\"\nmodo = \"escritura\"\nprueba_de = \"prod\"\n\
+                [fuentes.prueba.permisos]\ndocs = [\"agregar\"]\n";
+    let cfg = Configuracion::desde_toml(toml, e.dir.path()).unwrap();
+    let mut w = cfg.abrir_escritura("prueba.docs").unwrap();
+    assert!(w.audita().is_none());
+    sin_permiso(w.cambiar(1, &[("IMPORTE", numero("1"))], None, Ejecucion::Aplicar));
+    assert!(
+        w.agregar(&[("NUM_DOC", texto("D00007"))], Ejecucion::Aplicar)
+            .unwrap()
+            .escrito
+    );
+    // Sin permisos, una copia de pruebas escribe todo, como antes.
+    assert!(e.abrir("docs").bloqueo_cambios().is_none());
+}

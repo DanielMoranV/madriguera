@@ -265,9 +265,10 @@ impl SeccionServidor {
                 let def = fuentes
                     .fuente(f)
                     .map_err(|_| error("la fuente no existe"))?;
-                if def.def.modo != madriguera::fuentes::Modo::Escritura {
+                if def.def.modo == madriguera::fuentes::Modo::Lectura {
                     return Err(error(
-                        "la fuente no está en modo escritura (modo = \"escritura\" y prueba_de)",
+                        "la fuente es de lectura (modo = \"escritura\" con prueba_de, o \
+                         modo = \"produccion\" con permisos)",
                     ));
                 }
                 if !c.puede(f) {

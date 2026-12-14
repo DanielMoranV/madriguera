@@ -19,8 +19,9 @@ No es un framework web ni ejecuta código FoxPro. Es la capa de almacenamiento.
 4. **Genérico.** Todo se deduce de los archivos; lo específico de cada
    instalación vive en la configuración de fuentes, fuera del motor.
 5. **Escribir, con las mayores garantías:** cada operación se valida byte a
-   byte contra Visual FoxPro 9 real antes de habilitarla, y solo se escribe
-   en copias de pruebas.
+   byte contra Visual FoxPro 9 real antes de habilitarla. Se escribe en
+   copias de pruebas y, en producción, solo en las tablas y con las
+   operaciones que la configuración declara, siempre con auditoría.
 
 ## Arquitectura
 
@@ -78,8 +79,15 @@ nombre no se confunden. Ver `madriguera.ejemplo.toml`.
 
 Reglas de la configuración:
 
-- `modo = "escritura"` exige `prueba_de`: solo se escribe en copias de pruebas.
-- Una fuente de pruebas no puede resolver a la misma carpeta que su producción.
+- `modo = "escritura"` exige `prueba_de`: es una copia de pruebas.
+- Una fuente de pruebas no puede resolver a la misma carpeta que su producción
+  ni que ninguna fuente `produccion`.
+- `modo = "produccion"` exige `permisos` (tabla → operaciones) y `auditoria`.
+  Lo que no está en `permisos` se rechaza antes de bloquear nada, también las
+  cascadas del RI hacia tablas sin el permiso. El propio escritor anota cada
+  escritura en la auditoría de la fuente, así que ninguna superficie se la
+  salta. Una copia de pruebas puede declarar los mismos `permisos` para
+  probar con las mismas reglas.
 - Las relaciones salen del DBC (objetos `Relation` y código RI) y de las
   `[[relacion]]` de la configuración, que pueden unir dos fuentes (fase 9).
 
@@ -321,7 +329,7 @@ con una herramienta real o solo código.
 
 | Qué | Por qué importa | Para cerrarlo |
 |---|---|---|
-| **Escribir en producción** | Hoy es imposible por diseño: `modo = "escritura"` exige `prueba_de`, y una fuente de pruebas no puede ser la carpeta de producción. | Decidir si se abre, para qué tablas, campos y clientes, con qué periodo de prueba en paralelo y con qué copia de seguridad y vuelta atrás. Después, una forma explícita de habilitarlo en la configuración. |
+| Escribir en producción | Abierto con `modo = "produccion"`: lista cerrada de tablas y operaciones, y auditoría obligatoria. Primer uso: las altas y cambios que data-analytics hacía con su propio escritor (devoluciones y bandeja de pagos de Sisclin). | Ampliar tabla a tabla, con la operación probada antes en la copia de pruebas con los mismos `permisos`. |
 | Licencia | Necesaria para distribuir o publicar. | Decisión. |
 | Publicar en crates.io / PyPI | Los nombres `madriguera` están libres en ambos (diciembre de 2026). | Decisión; depende de la licencia. |
 | Instalación del servicio | Hoy: binarios del CI y `madriguera-servidor servicio` en Windows o una unidad de systemd. | Decidir si hace falta un instalador. |

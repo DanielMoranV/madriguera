@@ -321,8 +321,11 @@ async fn fuentes(State(estado): State<Arc<Estado>>, Extension(cliente): Cli) -> 
         .map(|f| {
             json!({
                 "nombre": f.nombre,
-                "modo": format!("{:?}", f.def.modo).to_lowercase(),
+                "modo": f.def.modo.nombre(),
                 "prueba_de": f.def.prueba_de,
+                "permisos": f.def.permisos.iter().map(|(t, ops)| {
+                    (t.clone(), json!(ops.iter().map(|o| o.nombre()).collect::<Vec<_>>()))
+                }).collect::<serde_json::Map<_, _>>(),
             })
         })
         .collect();
