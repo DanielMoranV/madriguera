@@ -13,7 +13,7 @@ use crate::cdx::Control;
 use crate::codepage::Codepage;
 use crate::error::{Error, Resultado};
 use crate::es::{resolver_hermano, Archivo, Firma, Origen};
-use crate::memo::{ArchivoMemo, LecturaMemo, LIMITE_MEMO_POR_OMISION};
+use crate::memo::{ArchivoMemo, LecturaMemo, VentanasMemo, LIMITE_MEMO_POR_OMISION};
 
 /// Byte de borrado: registro activo.
 pub const BANDERA_ACTIVO: u8 = b' ';
@@ -401,10 +401,43 @@ impl Tabla {
     /// lectura para minimizar viajes por la red. Devuelve los registros
     /// ordenados por número y sin duplicados.
     pub fn registros(&self, numeros: &[u32]) -> Resultado<Vec<Registro>> {
-        self.crudos(numeros)?
+        let crudos = self.crudos(numeros)?;
+        let ventanas = self.precargar_memos(crudos.iter().map(|(_, b)| b.as_slice()))?;
+        crudos
             .iter()
-            .map(|(n, bytes)| self.decodificar(*n, bytes))
+            .map(|(n, bytes)| self.decodificar_con(*n, bytes, &ventanas))
             .collect()
+    }
+
+    /// Lee de una vez los memos visibles de un lote de registros crudos.
+    fn precargar_memos<'b>(
+        &self,
+        registros: impl Iterator<Item = &'b [u8]>,
+    ) -> Resultado<VentanasMemo> {
+        let Some(memo) = &self.memo else {
+            return Ok(VentanasMemo::default());
+        };
+        let campos: Vec<&Campo> = self
+            .indices_visibles
+            .iter()
+            .map(|&i| &self.cabecera.campos[i])
+            .filter(|c| c.tipo.usa_memo())
+            .collect();
+        if campos.is_empty() {
+            return Ok(VentanasMemo::default());
+        }
+        let mut bloques = Vec::new();
+        for bytes in registros {
+            for c in &campos {
+                if let Some(Ok(b)) = bytes
+                    .get(c.desplazamiento..c.desplazamiento + c.longitud)
+                    .map(bloque_memo)
+                {
+                    bloques.push(b);
+                }
+            }
+        }
+        memo.precargar(&bloques)
     }
 
     /// Como [`Tabla::registros`], pero devuelve los bytes sin decodificar.
@@ -469,6 +502,7 @@ impl Tabla {
             buffer: Vec::new(),
             primero_en_buffer: 0,
             en_buffer: 0,
+            memos: VentanasMemo::default(),
         }
     }
 
@@ -490,6 +524,16 @@ impl Tabla {
 
     /// Decodifica los bytes crudos de un registro.
     pub fn decodificar(&self, numero: u32, bytes: &[u8]) -> Resultado<Registro> {
+        self.decodificar_con(numero, bytes, &VentanasMemo::default())
+    }
+
+    /// Como [`Tabla::decodificar`], con los memos del lote ya leídos.
+    fn decodificar_con(
+        &self,
+        numero: u32,
+        bytes: &[u8],
+        ventanas: &VentanasMemo,
+    ) -> Resultado<Registro> {
         let bandera = bytes[0];
         let nullflags = self.cabecera.indice_nullflags.map(|i| {
             let c = &self.cabecera.campos[i];
@@ -509,7 +553,7 @@ impl Tabla {
                 });
                 continue;
             };
-            valores.push(self.decodificar_campo(campo, crudo, nullflags)?);
+            valores.push(self.decodificar_campo(campo, crudo, nullflags, ventanas)?);
         }
         Ok(Registro {
             numero,
@@ -525,6 +569,7 @@ impl Tabla {
         campo: &Campo,
         crudo: &[u8],
         nullflags: Option<&[u8]>,
+        ventanas: &VentanasMemo,
     ) -> Resultado<Valor> {
         if let (Some(bit), Some(flags)) = (campo.bit_nulo, nullflags) {
             if bit_activo(flags, bit) {
@@ -565,7 +610,7 @@ impl Tabla {
                 Some(_) => invalido("valor lógico no reconocido"),
             },
             TipoCampo::Memo | TipoCampo::General | TipoCampo::Blob => {
-                self.decodificar_memo(campo, crudo)?
+                self.decodificar_memo(campo, crudo, ventanas)?
             }
             TipoCampo::Varchar | TipoCampo::Varbinary => {
                 let largo = match (campo.bit_variable, nullflags) {
@@ -626,7 +671,12 @@ impl Tabla {
         }
     }
 
-    fn decodificar_memo(&self, campo: &Campo, crudo: &[u8]) -> Resultado<Valor> {
+    fn decodificar_memo(
+        &self,
+        campo: &Campo,
+        crudo: &[u8],
+        ventanas: &VentanasMemo,
+    ) -> Resultado<Valor> {
         let invalido = |motivo: String| Valor::Invalido {
             bruto: crudo.to_vec(),
             motivo,
@@ -643,7 +693,7 @@ impl Tabla {
                 "el campo apunta al bloque {bloque} pero no hay archivo memo"
             )));
         };
-        Ok(match memo.leer(bloque)? {
+        Ok(match memo.leer_con(bloque, ventanas)? {
             LecturaMemo::Vacio => Valor::Vacio,
             LecturaMemo::Invalido(m) => invalido(m),
             LecturaMemo::Contenido(m) => {
@@ -685,6 +735,8 @@ pub struct Recorrido<'a> {
     buffer: Vec<u8>,
     primero_en_buffer: u32,
     en_buffer: u32,
+    /// Memos de los registros del buffer, leídos con ellos.
+    memos: VentanasMemo,
 }
 
 impl Recorrido<'_> {
@@ -714,6 +766,12 @@ impl Recorrido<'_> {
             .leer_exacto(self.tabla.offset(self.siguiente), &mut self.buffer)?;
         self.primero_en_buffer = self.siguiente;
         self.en_buffer = cantidad;
+        let borrados = self.incluir_borrados;
+        self.memos = self.tabla.precargar_memos(
+            self.buffer
+                .chunks_exact(lr)
+                .filter(|r| borrados || r[0] != BANDERA_BORRADO),
+        )?;
         Ok(())
     }
 }
@@ -742,7 +800,7 @@ impl Iterator for Recorrido<'_> {
             if !self.incluir_borrados && bytes[0] == BANDERA_BORRADO {
                 continue;
             }
-            return Some(self.tabla.decodificar(numero, bytes));
+            return Some(self.tabla.decodificar_con(numero, bytes, &self.memos));
         }
     }
 }
@@ -829,7 +887,7 @@ fn decodificar_numero(crudo: &[u8]) -> Valor {
     }
 }
 
-fn decodificar_fecha(crudo: &[u8]) -> Valor {
+pub(crate) fn decodificar_fecha(crudo: &[u8]) -> Valor {
     if crudo.iter().all(|&b| b == b' ' || b == 0 || b == b'0') {
         return Valor::Vacio;
     }
@@ -845,7 +903,13 @@ fn decodificar_fecha(crudo: &[u8]) -> Valor {
             .iter()
             .fold(0, |acc, &d| acc * 10 + (d - b'0') as u32)
     };
-    match NaiveDate::from_ymd_opt(n(0..4) as i32, n(4..6), n(6..8)) {
+    // VFP lee el año 0000 como 1900: es la fecha que pone en la clave del
+    // índice (`docs/LECCIONES.md`, 31).
+    let anio = match n(0..4) {
+        0 => 1900,
+        a => a as i32,
+    };
+    match NaiveDate::from_ymd_opt(anio, n(4..6), n(6..8)) {
         Some(f) => Valor::Fecha(f),
         None => invalido("fecha inexistente"),
     }
@@ -895,5 +959,25 @@ fn decodificar_fecha_hora(crudo: &[u8]) -> Valor {
     match hora {
         Some(h) => Valor::FechaHora(fecha.and_time(h)),
         None => invalido("hora inválida"),
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn el_anio_cero_es_1900_como_en_vfp() {
+        let f = |s: &str| decodificar_fecha(s.as_bytes());
+        assert_eq!(
+            f("00001002"),
+            Valor::Fecha(NaiveDate::from_ymd_opt(1900, 10, 2).unwrap())
+        );
+        assert_eq!(
+            f("20151002"),
+            Valor::Fecha(NaiveDate::from_ymd_opt(2015, 10, 2).unwrap())
+        );
+        assert_eq!(f("00000000"), Valor::Vacio);
+        assert!(matches!(f("00001302"), Valor::Invalido { .. }));
     }
 }

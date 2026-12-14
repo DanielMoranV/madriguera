@@ -284,9 +284,10 @@ escribir = ["pruebas"]
 
 Cada petición toma los mismos bloqueos que Visual FoxPro 9, escribe y los
 suelta, así que se puede escribir con FoxPro trabajando en la misma tabla.
-Mantiene el CDX y los memos como VFP. Lo que el motor aún no sabe mantener
-(tags `FOR`, `UNIQUE` o descendentes, triggers y reglas del DBC, campos
-general) se rechaza con `422 escritura_no_permitida` sin escribir nada. Los
+Mantiene el CDX (también los tags descendentes, `FOR` y `UNIQUE`) y los
+memos como VFP. Lo que el motor aún no sabe mantener (triggers propios y
+reglas del DBC, tags `UNIQUE` con `FOR`, campos general, blob, `V` y `Q`) se
+rechaza con `422 escritura_no_permitida` sin escribir nada. Los
 triggers de integridad referencial del asistente de VFP sí se siguen: una
 baja da de baja también los registros hijos de las tablas de la misma
 fuente, y cambiar la clave la propaga a los hijos vivos; la respuesta los
@@ -690,5 +691,11 @@ el servicio envía la señal de cierre y termina las peticiones en curso.
 
 ## Pendiente
 
-- Probar la escritura por SQL con Laravel (Eloquent), DBeaver y Power BI
-  reales; las pruebas usan el protocolo con sentencias simples y preparadas.
+- Probar el protocolo PostgreSQL con Laravel (Eloquent), DBeaver y Power BI
+  reales; las pruebas usan psql, PDO, psycopg y pandas con sentencias simples
+  y preparadas.
+- Clave de idempotencia en `POST`/`PATCH` (hoy un reintento tras un corte de
+  red puede repetir un alta).
+
+El resto de lo pendiente del proyecto está en
+[DISENO.md](DISENO.md#pendiente).

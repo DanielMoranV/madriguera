@@ -71,7 +71,9 @@ campo (bytes 19–23), no en los registros, y FoxPro respeta un valor reservado
 desde fuera (`dbf_writer/writer.py`).
 
 - **Aplicado:** `Campo::autoinc_siguiente` y `Campo::autoinc_paso`.
-- **Pendiente:** reservar valores al escribir (fase de escritura).
+- **Aplicado al escribir (fase 5c):** un alta toma el siguiente valor y
+  avanza el de la cabecera bajo el bloqueo de la cabecera; cambiarlo se
+  rechaza, como VFP con `SET AUTOINCERROR ON`.
 
 ### 7. Fechas y horas
 
@@ -104,11 +106,14 @@ encontrado contiene la clave buscada (`app/core/etl/cdx_reader.py`,
   `Auto`, `Tabla::buscar` cae al recorrido completo e informa del motivo en
   `Via::Recorrido`. Si el CDX cambia durante una búsqueda, `Error::ArchivoCambio`
   (no se cae al recorrido: se debe reintentar).
-- **Pendiente de verificar contra datos reales:** las codificaciones de claves
-  numéricas, de fecha, de fecha y hora y de campos `I`, el orden del texto de
-  la expresión y el filtro `FOR`, y la colación (solo `MACHINE`; con `GENERAL`
-  la verificación detecta la diferencia). Se comprueba con
-  `madriguera validar-indice`.
+- **Verificado contra datos reales** (diciembre de 2026): las claves de
+  carácter, numéricas, de fecha, de fecha y hora y de campos `I` de las 141
+  tablas con CDX de las copias de Sisclin y Sislab; 134 cuadran entera y en
+  7 solo difieren registros sueltos, como un índice desactualizado (la
+  octava, `sc00l01`, era el año 0000: lección 31). Los
+  filtros `FOR`, `UNIQUE` y los tags descendentes, contra VFP 9 (lección
+  30). **Pendiente:** la colación `GENERAL` (hoy la verificación detecta la
+  diferencia). Se comprueba con `madriguera validar-indice`.
 
 ### 10. Modo sombra
 
@@ -657,6 +662,23 @@ diez operaciones de VFP con la tabla compartida, cada una en su copia.
   repite claves. La búsqueda por campo y el SQL siguen sin usarlos.
 - **Pendiente:** `UNIQUE` con `FOR` (se rechaza) y la baja en cascada del
   RI con tags `FOR … DELETED()` en el padre o las hijas (se rechaza).
+
+### 31. VFP lee el año 0000 como 1900
+
+- **Qué pasó:** `sc00l01` tiene cuatro registros con `FEC_GC` `0000MMDD`
+  (por ejemplo `00001002`, el 2 de octubre de un año que falta). El índice
+  `FEC_GC` que mantiene VFP tiene para ellos el día juliano de 1900-10-02,
+  1900-10-09, 1900-10-29 y 1900-10-16: VFP lee el año 0000 como 1900. El
+  motor lo leía como el año 0, así que `validar-indice` marcaba ese tag como
+  fuera de sincronía, y Python, que solo tiene fechas de los años 1 a 9999,
+  no podía leer la tabla entera (`ValueError: year 0 is out of range`).
+- **Aplicado:** el año 0000 de un campo `D` se lee como 1900, al leer la
+  tabla y al calcular claves de índice. En Python, una fecha que Python no
+  puede representar es un `Invalido`, nunca una excepción que tumbe la
+  lectura.
+- **Pendiente:** solo está medido el año 0000. Los años 0001–0099 de un
+  campo `D` no aparecen en los datos y no se sabe si VFP también los
+  desplaza.
 
 ## Operación
 

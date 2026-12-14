@@ -3,6 +3,7 @@
 mod cabecera;
 pub(crate) mod codificar;
 mod tabla;
+pub(crate) use tabla::decodificar_fecha;
 mod valor;
 
 pub use cabecera::{

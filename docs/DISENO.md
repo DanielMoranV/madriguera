@@ -2,7 +2,7 @@
 
 ## Objetivo
 
-Un motor que lea y, más adelante, escriba tablas Visual FoxPro (DBF, memos FPT,
+Un motor que lea y escriba tablas Visual FoxPro (DBF, memos FPT,
 índices CDX y contenedores DBC) de forma rápida y fiel al formato, desde Windows
 o Linux, con los archivos en disco local o en una carpeta compartida de la red
 local, y sin depender de ningún sistema concreto.
@@ -18,7 +18,9 @@ No es un framework web ni ejecuta código FoxPro. Es la capa de almacenamiento.
 3. **Pensado para la red.** Lo que cuesta es cada viaje de ida y vuelta.
 4. **Genérico.** Todo se deduce de los archivos; lo específico de cada
    instalación vive en la configuración de fuentes, fuera del motor.
-5. **Escribir es la última fase**, con las mayores garantías.
+5. **Escribir, con las mayores garantías:** cada operación se valida byte a
+   byte contra Visual FoxPro 9 real antes de habilitarla, y solo se escribe
+   en copias de pruebas.
 
 ## Arquitectura
 
@@ -30,15 +32,20 @@ memo       FPT y DBT
 fuentes    varias carpetas o DBC con nombre, validación pruebas/producción
 expr       parser y evaluador de expresiones VFP (claves de índice, filtros)
 cdx        búsqueda exacta, por prefijo y por rango
-dbc        lectura mínima: objetos y propiedades (triggers, reglas)
-escritura  altas, cambios de campos y memos, baja y recuperación (fases 5a–5c)
-cdx        mantenimiento al cambiar claves y en altas (fase 5c)
+dbc        objetos y propiedades (triggers, reglas, relaciones, código)
+ri         reconoce el código de integridad referencial del asistente de VFP
+relaciones del DBC, del código RI y declaradas; navegación y comprobación
+escritura  altas, cambios, memos, baja y recuperación, cascadas RI (fases 5–12)
+cdx        mantenimiento al cambiar claves y en altas (fases 5c y 12)
 bloqueo    bytes de bloqueo de VFP 9: OFD en Linux, LockFileEx en Windows (fase 6)
+auditoria  informe de cada escritura y registro JSONL
 ---------- pendientes ----------
 colacion   GENERAL y otras
-cdx        tags FOR, UNIQUE y descendentes
-dbc        nombres largos y relaciones del contenedor
+dbc        nombres largos de campos
 ```
+
+Fuera del núcleo: `madriguera-cli` (CLI), `madriguera-py` (Python) y
+`madriguera-servidor` (HTTP/JSON y protocolo PostgreSQL con DataFusion).
 
 ### E/S
 
@@ -73,9 +80,8 @@ Reglas de la configuración:
 
 - `modo = "escritura"` exige `prueba_de`: solo se escribe en copias de pruebas.
 - Una fuente de pruebas no puede resolver a la misma carpeta que su producción.
-- Las relaciones vendrán del DBC si existe, o de un archivo declarado por
-  fuente (`relaciones`) para tablas libres. Las relaciones entre fuentes se
-  declaran aparte.
+- Las relaciones salen del DBC (objetos `Relation` y código RI) y de las
+  `[[relacion]]` de la configuración, que pueden unir dos fuentes (fase 9).
 
 ## Comunicación con el exterior
 
@@ -86,20 +92,23 @@ archivos.
 | Forma | Para qué | Estado |
 |---|---|---|
 | Librería Rust | Núcleo | **fase 1** |
-| CLI `madriguera` | Diagnóstico, exportación, scripts | **fases 1–2** (`inspeccionar`, `volcar`, `fuentes`, `indices`, `buscar`, `validar-indice`) |
+| CLI `madriguera` | Diagnóstico, exportación, scripts, escritura en pruebas | **hecha** (`inspeccionar`, `volcar`, `fuentes`, `indices`, `buscar`, `validar-indice`, relaciones, `escribible`, `cambiar`, `agregar`, `borrar`, `recuperar`) |
 | Librería Python (PyO3, wheels Windows/Linux) | ETL, FastAPI; resultados en Arrow | **fase 3** (`crates/madriguera-py`) |
 | API en C (cdylib + header) | .NET, Go, otros lenguajes | pendiente |
-| Servidor LAN: protocolo PostgreSQL | SQL de lectura desde psql, DBeaver, Power BI, psycopg | **fase 4** (`sql` en `[servidor]`) |
-| Servidor LAN: HTTP/JSON | Búsquedas puntuales, estado, salud; más adelante, escritura | **fase 4** (`madriguera-servidor`, ver [SERVIDOR.md](SERVIDOR.md)) |
+| Servidor LAN: protocolo PostgreSQL | SQL desde psql, Laravel, psycopg, pandas; escritura en pruebas | **fases 4 y 10** (`sql` en `[servidor]`; DBeaver y Power BI sin probar) |
+| Servidor LAN: HTTP/JSON | Búsquedas puntuales, exportación, escritura en pruebas | **fases 4 y 7** (`madriguera-servidor`, ver [SERVIDOR.md](SERVIDOR.md)) |
 | Servidor LAN: Arrow Flight | Transferencias masivas | opcional |
 
-**Escritura remota.** No por SQL libre, sino con una API explícita: localización
-por clave de negocio, `dry_run` por omisión, clave de idempotencia, auditoría
-(valor anterior y nuevo) y permisos por fuente y por campo.
+**Escritura remota.** Por la API HTTP (registro por número, `simular`,
+`si_coincide` para concurrencia optimista) y por SQL (`INSERT`, `UPDATE`,
+`DELETE`, fase 10), con los mismos permisos por cliente y fuente, campos
+ocultos y auditoría (valor anterior y nuevo, cliente). Falta la clave de
+idempotencia.
 
-**Avisos de cambios.** inotify no funciona sobre CIFS, así que el método general
-es sondear la firma de cada tabla y emitir los registros nuevos o cambiados. En
-Windows se puede añadir la notificación nativa de cambios.
+**Avisos de cambios** (pendiente). inotify no funciona sobre CIFS, así que el
+método general sería sondear la firma de cada tabla y emitir los registros
+nuevos o cambiados. En Windows se puede añadir la notificación nativa de
+cambios.
 
 ### Despliegue en la red local
 
@@ -118,7 +127,12 @@ permisos por fuente; TLS recomendado si viajan datos personales.
 
 1. **Lectura de tablas** — *hecha*. DBF, FPT/DBT, codepages, `_NullFlags`,
    diagnóstico, fuentes múltiples, CLI. CI en Windows y Linux.
-2. **Índices CDX en lectura** — *hecha, pendiente de validar con datos reales*.
+2. **Índices CDX en lectura** — *hecha y validada con datos reales*:
+   `validar-indice` sobre las 141 tablas con CDX de las copias de pruebas
+   de Sisclin y Sislab (diciembre de 2026) da 134 sin ninguna diferencia;
+   en las otras 7, uno o pocos registros no tienen entrada o tienen la
+   clave de otro, en tags cuyos demás registros cuadran (ver
+   [Pendiente](#pendiente)).
    Claves de carácter, numéricas y de fecha; búsqueda exacta, por prefijo y por
    rango; tags descendentes; evaluador de expresiones (UPPER, STR, DTOS, PADL,
    BINTOC, IIF…); toda clave encontrada se comprueba contra el registro; modo
@@ -131,8 +145,9 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      lectura en Arrow por la interfaz PyCapsule, que pyarrow, Polars y DuckDB
      leen sin copiar. Lee sin el GIL.
    - *Hecho en la fase 9:* relaciones (ver abajo).
-   - *Pendiente:* proveedor de tablas para DataFusion (SQL con filtros que
-     usen los índices).
+   - *Hecho en la fase 4:* proveedor de tablas para DataFusion (SQL con
+     filtros que usan los índices).
+   - *Pendiente:* API en C para otros lenguajes.
 4. **Servidor LAN.**
    - *Hecho:* HTTP/JSON de solo lectura (`madriguera-servidor`): tokens por
      cliente con permisos por fuente y campos ocultos por tabla, TLS,
@@ -143,8 +158,10 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      consultas concurrentes. Ver [SERVIDOR.md](SERVIDOR.md).
    - *Hecho en la fase 10:* escritura por SQL (ver abajo).
    - *Pendiente:* validar el protocolo PostgreSQL con DBeaver y Power BI.
-5. **Escritura en carpeta de pruebas, sin concurrencia.** Por etapas, de menor a
-   mayor riesgo; cada una validada contra VFP 9 real.
+5. **Escritura en carpeta de pruebas, sin concurrencia** — *hecha*. Por
+   etapas, de menor a mayor riesgo; cada una validada contra VFP 9 real. Lo
+   que cada etapa rechazaba lo levantaron las siguientes; lo que queda, en
+   [Pendiente](#pendiente).
    - *5a, hecha y validada byte a byte contra VFP 9:* cambio de campos
      que no usa ningún índice y baja/recuperación lógica, desde la librería
      (`Fuente::abrir_escritura`, `Escritor`) y la CLI (`escribible`,
@@ -173,8 +190,8 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      reproducen byte a byte salvo la cola de los nodos interiores, donde VFP
      deja restos de memoria (`LECCIONES.md`, 20g). Antes de escribir se
      comprueba que la clave vieja esté en el tag (si no, se rechaza) y que un
-     tag candidato no repita claves. Siguen bloqueados los campos de tags
-     `FOR`, `UNIQUE` o descendentes. Un segundo experimento
+     tag candidato no repita claves. Los campos de tags `FOR`, `UNIQUE` o
+     descendentes quedaron bloqueados hasta la fase 12. Un segundo experimento
      (`docs/vfp/5c_interiores.prg`, 300 inserciones en tres tags) fijó cómo
      se parten los nodos interiores y el orden de los tags. Prueba
      diferencial en `docs/vfp/5c_diferencial.prg`: 2 bajas y 300 `REPLACE`
@@ -194,7 +211,7 @@ permisos por fuente; TLS recomendado si viajan datos personales.
      tabla con todos los tipos, NULL, autoincremental, memos y cinco tags) y
      `docs/vfp/5c_altas.py`, que las repite: el DBF, el CDX y el FPT son
      idénticos a los de VFP en los 40 pasos.
-6. **Escritura concurrente con FoxPro en vivo.** Bloqueos idénticos a los de VFP
+6. **Escritura concurrente con FoxPro en vivo** — *hecha*. Bloqueos idénticos a los de VFP
    (`bloqueo.rs`), medidos con VFP real: `docs/vfp/6_bloqueos.prg` y
    `LECCIONES.md`, 20j. Cada escritura toma todos sus bloqueos a la vez (el
    registro, o la cabecera en un alta; el CDX si cambia una clave o es un
@@ -271,19 +288,89 @@ permisos por fuente; TLS recomendado si viajan datos personales.
 
 - Unitarias y de integración con tablas sintéticas generadas en las propias
   pruebas (`crates/madriguera/tests/comun`).
-- **Pendiente:** corpus de referencia generado por Visual FoxPro 9 real (una
-  máquina virtual Windows) y pruebas diferenciales: cada operación del motor
-  se compara byte a byte con lo que produce VFP. Imprescindible antes de
-  escribir.
-- **Pendiente:** matriz de red: Windows contra recurso de Windows, Linux con
-  CIFS contra Windows, Linux contra Samba, y acceso local; más una prueba con
-  FoxPro añadiendo registros mientras el motor lee.
+- **Experimentos con Visual FoxPro 9 real** (`docs/vfp/`): cada fase de
+  escritura tiene un programa que VFP ejecuta en una carpeta de pruebas de la
+  red y una prueba diferencial que repite lo mismo con Madriguera y compara
+  byte a byte. El orden de bloqueos y escrituras se mide con Process Monitor.
+  Las reglas que salen de ahí quedan en pruebas sintéticas del núcleo.
+- **Red probada:** Linux con CIFS contra el servidor de archivos Windows, con
+  FoxPro escribiendo a la vez (fase 6). Pendiente el resto de la matriz (ver
+  [Pendiente](#pendiente)).
 - Las pruebas contra tablas reales se ejecutan aparte, en el servidor donde
   están los datos, contra fuentes de pruebas. Los datos nunca entran al
   repositorio.
 
-## Decisiones pendientes
+## Pendiente
 
-- Licencia del proyecto.
-- Si se publica en crates.io / PyPI (los nombres `madriguera` están libres en
-  ambos a diciembre de 2026).
+Estado a diciembre de 2026, tras la fase 12. Censo de las copias de pruebas
+de Sisclin y Sislab (248 tablas): todas se leen; en todas se puede escribir
+salvo `sis_dser`, cuyo tag `NUM_GC` usa un campo que no existe. Lo único
+bloqueado en las demás son los campos autoincrementales (95 tablas; VFP
+tampoco los deja cambiar salvo con `SET AUTOINCERROR OFF`) y un memo en cada
+una de las dos copias sueltas `sc0204a - copia` y `SC0204B - copia`, que no
+tienen su FPT. Ninguna tiene campos `G`, `W`, `V`, `Q`, `B`, `Y` ni
+`F`, tags `FOR`, `UNIQUE` o descendentes, colación `GENERAL` ni archivos
+`.IDX`.
+
+Así que lo que falta para Sisclin y Sislab es sobre todo **decidir y
+verificar**, no implementar. Cada punto dice qué hace falta para cerrarlo:
+una decisión, un experimento con VFP 9 (como los de `docs/vfp/`), una prueba
+con una herramienta real o solo código.
+
+### 1. Decisiones
+
+| Qué | Por qué importa | Para cerrarlo |
+|---|---|---|
+| **Escribir en producción** | Hoy es imposible por diseño: `modo = "escritura"` exige `prueba_de`, y una fuente de pruebas no puede ser la carpeta de producción. | Decidir si se abre, para qué tablas, campos y clientes, con qué periodo de prueba en paralelo y con qué copia de seguridad y vuelta atrás. Después, una forma explícita de habilitarlo en la configuración. |
+| Licencia | Necesaria para distribuir o publicar. | Decisión. |
+| Publicar en crates.io / PyPI | Los nombres `madriguera` están libres en ambos (diciembre de 2026). | Decisión; depende de la licencia. |
+| Instalación del servicio | Hoy: binarios del CI y `madriguera-servidor servicio` en Windows o una unidad de systemd. | Decidir si hace falta un instalador. |
+
+### 2. Verificar lo que ya funciona
+
+| Qué | Estado | Para cerrarlo |
+|---|---|---|
+| Cascadas RI (baja y cambio de clave) con VFP escribiendo a la vez en el padre o las hijas | Probado con bloqueos simulados; las escrituras simples, con VFP en vivo (fase 6). | Experimento de convivencia como `6_convivencia.prg`, con bajas y cambios de clave en cascada (lección 26). |
+| Protocolo PostgreSQL con DBeaver, Power BI y Laravel Eloquent | Probado con psql, PDO, psycopg y pandas. | Probarlo con esas herramientas reales y añadir lo que pidan del catálogo `pg_*`. |
+| Cierre de tablas inactivas del servidor frente a VFP (`PACK`, `REINDEX` en exclusiva) | Implementado (lección 25). | Prueba con VFP en la red. |
+| Matriz de red | Probado: Linux con CIFS contra el servidor Windows. | Windows contra recurso de Windows, Linux contra Samba y disco local. |
+| Las 7 tablas cuyos índices no cuadran del todo con los datos (`PRODEAN`, `sc0012`, `sc0029`, `sc0032`, `sc00f1`, `sc00f5`, `sc1001`) | Parecen índices desactualizados de las copias (registros sin entrada, claves en blanco o de otro registro), no fallos de lectura: el resto de cada tag cuadra. Mientras no se reindexen, la escritura rechaza cambiar los campos indexados de esos registros (no encuentra su clave en el tag). | Abrir las mismas copias en VFP y comprobar que ve lo mismo (`SEEK` de esas claves); después, `REINDEX` en las copias. |
+| Montajes CIFS sin `serverino` | Sin aviso (lección 13). | Solo código: detectarlo y avisar. |
+
+### 3. Escritura que hoy se rechaza
+
+Todo se rechaza antes de escribir, con el motivo en `escribible`. Ninguno de
+estos casos aparece en Sisclin ni en Sislab.
+
+| Qué | Para cerrarlo |
+|---|---|
+| Campos general y blob (`G`, `W`) | Experimento VFP. |
+| Campos `V` y `Q` (también el orden de bits con NULL, lección 5) | Experimento VFP. |
+| Memos de puntero ASCII de 10 dígitos (dBase, FoxPro 2) | Experimento con esos formatos. |
+| Dar valor a un autoincremental (`SET AUTOINCERROR OFF`) | Experimento VFP; hoy se bloquea como hace VFP por omisión. |
+| Triggers propios y reglas de campo o de tabla del DBC | No se puede ejecutar código FoxPro. Como mucho, reconocer reglas sencillas (`!EMPTY(x)`) y comprobarlas antes de escribir. |
+| Trigger de insert del DBC (bloquea altas y `RECALL`) | Igual que el anterior, salvo el del asistente RI (restrict), que se podría reconocer. |
+| Valores por omisión del DBC en las altas | Hoy hay que darlos; evaluarlos si son expresiones simples. Solo código y un experimento corto. |
+| Integridad referencial restrict, cascadas anidadas (una hija con su propia cascada), cascada de update con claves que no son texto de la misma longitud y codepage, o con NULL antes o después | Experimento VFP por variante (como los de las fases 8 y 11). En Sisclin, las tres cascadas de update son de texto con la misma longitud. |
+| Tag `UNIQUE` con filtro `FOR` | Experimento VFP (lección 30). |
+| Baja en cascada con tags `FOR … DELETED()` en el padre o las hijas | Experimento VFP (lección 30). |
+| Índices `.IDX` sueltos y CDX no estructurales | Si la aplicación los abre con `SET INDEX`, una escritura de Madriguera no los actualiza. Leerlos y mantenerlos (o avisar) necesita un experimento. En las copias solo hay dos CDX sueltos que parecen restos (`sc00f7back.CDX`, `parametros__.CDX`). |
+
+### 4. Lectura
+
+| Qué | Para cerrarlo |
+|---|---|
+| Colación `GENERAL` (y otras) | Experimento VFP: claves de todos los caracteres de cada codepage. Hoy la validación detecta la diferencia y no se usa ese tag. |
+| Nombres largos de campos del DBC | Solo código: leerlos del DBC y ofrecerlos como alias. |
+| `.IDX` sueltos y CDX no estructurales | Solo código para leerlos; ver arriba para escribir. |
+
+### 5. Clientes y servidor
+
+| Qué | Para cerrarlo |
+|---|---|
+| Transacciones en SQL | No se pueden dar sobre un DBF sin deshacer; hoy un `ROLLBACK` tras escribir da error `25P02`. Se queda así salvo que haga falta un diario de deshacer. |
+| `UPDATE … FROM`, `DELETE … USING`, `ON CONFLICT` | Solo código, si algún cliente lo necesita. |
+| Clave de idempotencia en la API de escritura | Solo código. |
+| Avisos de cambios (sondeo de firma de tablas) | Solo código. |
+| API en C (cdylib + cabecera) para .NET, Go… | Solo código. |
+| Arrow Flight para transferencias masivas | Opcional; hoy hay Arrow IPC por HTTP. |

@@ -910,17 +910,13 @@ fn valor_campo(c: &Campo, ctx: &Contexto<'_>) -> Result<V, String> {
             i64::from_le_bytes(b.try_into().map_err(|_| "moneda de longitud inválida")?),
             4,
         )),
-        TipoCampo::Fecha => {
-            let t = texto();
-            if t.is_empty() || t.chars().all(|x| x == '0') {
-                V::D(None)
-            } else {
-                V::D(Some(
-                    NaiveDate::parse_from_str(&t, "%Y%m%d")
-                        .map_err(|_| format!("fecha inválida en {}", c.nombre))?,
-                ))
-            }
-        }
+        // Igual que al leer la tabla (también el año 0000, que VFP toma como
+        // 1900).
+        TipoCampo::Fecha => match crate::dbf::decodificar_fecha(b) {
+            crate::Valor::Fecha(f) => V::D(Some(f)),
+            crate::Valor::Vacio => V::D(None),
+            _ => return Err(format!("fecha inválida en {}", c.nombre)),
+        },
         TipoCampo::FechaHora => {
             let j = i32::from_le_bytes(b[0..4].try_into().map_err(|_| "fecha-hora corta")?) as i64;
             let ms = i32::from_le_bytes(b[4..8].try_into().map_err(|_| "fecha-hora corta")?) as i64;

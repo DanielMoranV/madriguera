@@ -9,7 +9,17 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 
 ## Estado
 
-**Fase 10: escritura por SQL (`INSERT`, `UPDATE`, `DELETE` por el protocolo PostgreSQL, con los mismos permisos y auditoría que la API). Fase 9: relaciones del DBC, del código RI y declaradas (también entre sistemas), navegables desde la CLI, Python y el servidor. Fase 7: la escritura (con los mismos bloqueos que VFP 9, probada con VFP escribiendo a la vez) también desde Python y desde el servidor HTTP, por cliente y con auditoría. En Linux, la carpeta de red tiene que estar montada con `cache=none`.**
+**Fases 1 a 12 hechas.** Lee cualquier tabla de Sisclin y Sislab y escribe en
+sus copias de pruebas como Visual FoxPro 9: archivos idénticos byte a byte a
+los de VFP (comprobado contra VFP real en cada fase), con sus bloqueos para
+convivir con FoxPro en vivo, índices CDX mantenidos (también descendentes,
+`FOR` y `UNIQUE`) e integridad referencial del DBC en cascada. Desde la CLI,
+Python, la API HTTP y SQL por el protocolo PostgreSQL. En las 248 tablas de
+pruebas, solo los autoincrementales (que VFP tampoco deja cambiar) y una tabla
+con un tag roto quedan fuera. **No escribe en producción**: es una decisión
+pendiente, no un límite técnico. Lo que falta está en
+[docs/DISENO.md](docs/DISENO.md#pendiente). En Linux, la carpeta de red tiene
+que estar montada con `cache=none`.
 
 | | |
 |---|---|
@@ -22,9 +32,9 @@ pensada para convivir con un sistema FoxPro que sigue en producción.
 | CLI | `inspeccionar`, `volcar` (JSONL/CSV), `fuentes`, `indices`, `buscar`, `validar-indice`, `relaciones`, `hijos`, `padre`, `validar-relaciones` |
 | Python | `import madriguera`: tablas, búsquedas, Arrow para pyarrow/Polars/DuckDB/pandas; escritura con `abrir_escritura` |
 | Servidor | `madriguera-servidor`: API JSON con tokens, escritura por cliente en fuentes de pruebas, TLS y campos ocultos por cliente; exportación en JSONL, CSV y Arrow; servicio de Windows — ver [docs/SERVIDOR.md](docs/SERVIDOR.md) |
-| SQL | protocolo PostgreSQL (DataFusion) en el servidor: psql, DBeaver, Laravel `pgsql`, pandas; filtros por índice; `INSERT`/`UPDATE`/`DELETE` en fuentes de pruebas |
-| Escritura (fases 5a a 7) | solo en fuentes de pruebas, con los bloqueos de VFP: altas, cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; auditoría; desde la CLI (simula por omisión), Python, HTTP y SQL — ver [docs/DISENO.md](docs/DISENO.md) |
-| DBC | lectura de triggers y reglas para proteger la escritura; integridad referencial en cascada del asistente de VFP al borrar y al cambiar la clave; nombres largos pendientes |
+| SQL | protocolo PostgreSQL (DataFusion) en el servidor: probado con psql, Laravel `pgsql`, psycopg y pandas (DBeaver y Power BI, sin probar); filtros por índice; `INSERT`/`UPDATE`/`DELETE` en fuentes de pruebas, sin transacciones |
+| Escritura (fases 5 a 12) | solo en fuentes de pruebas, con los bloqueos de VFP: altas, cambio de campos (también indexados, manteniendo el CDX) y de memos `M`, baja y recuperación lógica; auditoría; desde la CLI (simula por omisión), Python, HTTP y SQL. Se rechazan los campos general, blob, `V` y `Q` (ninguna tabla de Sisclin ni Sislab los tiene) — ver [docs/DISENO.md](docs/DISENO.md) |
+| DBC | lectura de triggers y reglas para proteger la escritura; integridad referencial del asistente de VFP en cascada al borrar y al cambiar la clave (restrict y cascadas anidadas, pendientes); nombres largos de campos, pendientes |
 | Relaciones | del DBC, del código RI y declaradas en la configuración (también entre sistemas): `relaciones`, `hijos`, `padre`, `validar-relaciones`; en Python y en el servidor |
 
 Las decisiones de diseño salen de un sistema real en producción; están en

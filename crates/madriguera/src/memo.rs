@@ -95,6 +95,42 @@ impl std::fmt::Debug for ArchivoMemo {
     }
 }
 
+/// Trozos del FPT leídos de una vez para los memos de un lote de registros
+/// (ver [`ArchivoMemo::precargar`]). Viven lo que el lote, igual que los bytes
+/// de los registros que se leyeron con ellos: no son una caché, porque FoxPro
+/// puede reescribir un memo en su sitio en cualquier momento.
+#[derive(Debug, Default)]
+pub struct VentanasMemo {
+    /// `(inicio, bytes)`, ordenados por inicio y sin solaparse.
+    trozos: Vec<(u64, Vec<u8>)>,
+}
+
+impl VentanasMemo {
+    /// Los `largo` bytes desde `offset`, si están enteros en un trozo.
+    fn buscar(&self, offset: u64, largo: usize) -> Option<&[u8]> {
+        let i = self
+            .trozos
+            .partition_point(|(inicio, _)| *inicio <= offset)
+            .checked_sub(1)?;
+        let (inicio, datos) = &self.trozos[i];
+        let desde = usize::try_from(offset - inicio).ok()?;
+        datos.get(desde..desde.checked_add(largo)?)
+    }
+
+    /// Número de lecturas con que se cargaron.
+    pub fn lecturas(&self) -> usize {
+        self.trozos.len()
+    }
+}
+
+/// Bytes que se leen tras el último memo de un trozo, para traer también sus
+/// datos (un memo más largo lee lo que falte aparte).
+const MARGEN_TRAS_MEMO: u64 = 2048;
+/// Hueco máximo entre dos memos para leerlos en el mismo trozo.
+const HUECO_MAXIMO: u64 = 64 * 1024;
+/// Tamaño máximo de un trozo.
+const TROZO_MAXIMO: u64 = 1024 * 1024;
+
 /// Resultado de buscar un memo por número de bloque.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LecturaMemo {
@@ -153,8 +189,53 @@ impl ArchivoMemo {
         self.origen.ruta()
     }
 
+    /// Lee de una vez los memos de `bloques` (un lote de registros) en pocos
+    /// trozos: los memos cercanos en el archivo van en la misma lectura. Sobre
+    /// la red, cada memo costaba dos viajes (cabecera y datos); así cuesta un
+    /// viaje por trozo. Solo FPT.
+    pub fn precargar(&self, bloques: &[u32]) -> Resultado<VentanasMemo> {
+        let mut offsets: Vec<u64> = bloques
+            .iter()
+            .filter(|&&b| b != 0)
+            .map(|&b| b as u64 * self.tamano_bloque as u64)
+            .collect();
+        if self.formato != FormatoMemo::Fpt || offsets.len() < 2 {
+            return Ok(VentanasMemo::default());
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        let mut rangos: Vec<(u64, u64)> = Vec::new();
+        for o in offsets {
+            let fin = o + 8 + MARGEN_TRAS_MEMO;
+            match rangos.last_mut() {
+                Some((inicio, f)) if o <= *f + HUECO_MAXIMO && fin - *inicio <= TROZO_MAXIMO => {
+                    *f = (*f).max(fin)
+                }
+                _ => rangos.push((o, fin)),
+            }
+        }
+        let tamano = self.tamano_actual(rangos.last().map_or(0, |r| r.1))?;
+        let mut trozos = Vec::with_capacity(rangos.len());
+        for (inicio, fin) in rangos {
+            let fin = fin.min(tamano);
+            if inicio >= fin {
+                continue;
+            }
+            let mut datos = vec![0u8; (fin - inicio) as usize];
+            let n = self.origen.leer_en(inicio, &mut datos)?;
+            datos.truncate(n);
+            trozos.push((inicio, datos));
+        }
+        Ok(VentanasMemo { trozos })
+    }
+
     /// Lee el memo que empieza en `bloque`. El bloque 0 significa «sin memo».
     pub fn leer(&self, bloque: u32) -> Resultado<LecturaMemo> {
+        self.leer_con(bloque, &VentanasMemo::default())
+    }
+
+    /// Como [`ArchivoMemo::leer`], tomando de `ventanas` lo que ya se leyó.
+    pub fn leer_con(&self, bloque: u32, ventanas: &VentanasMemo) -> Resultado<LecturaMemo> {
         if bloque == 0 {
             return Ok(LecturaMemo::Vacio);
         }
@@ -166,7 +247,7 @@ impl ArchivoMemo {
             )));
         }
         match self.formato {
-            FormatoMemo::Fpt => self.leer_fpt(bloque, offset, tamano),
+            FormatoMemo::Fpt => self.leer_fpt(bloque, offset, tamano, ventanas),
             FormatoMemo::Dbt => self.leer_dbt(offset, tamano),
         }
     }
@@ -182,12 +263,23 @@ impl ArchivoMemo {
         Ok(nuevo)
     }
 
-    fn leer_fpt(&self, bloque: u32, offset: u64, tamano: u64) -> Resultado<LecturaMemo> {
+    fn leer_fpt(
+        &self,
+        bloque: u32,
+        offset: u64,
+        tamano: u64,
+        ventanas: &VentanasMemo,
+    ) -> Resultado<LecturaMemo> {
         let mut cab = [0u8; 8];
-        if self.origen.leer_en(offset, &mut cab)? != 8 {
-            return Ok(LecturaMemo::Invalido(format!(
-                "cabecera del bloque {bloque} incompleta"
-            )));
+        match ventanas.buscar(offset, 8) {
+            Some(b) => cab.copy_from_slice(b),
+            None => {
+                if self.origen.leer_en(offset, &mut cab)? != 8 {
+                    return Ok(LecturaMemo::Invalido(format!(
+                        "cabecera del bloque {bloque} incompleta"
+                    )));
+                }
+            }
         }
         let tipo = match u32::from_be_bytes([cab[0], cab[1], cab[2], cab[3]]) {
             0 => TipoMemo::Binario,
@@ -210,8 +302,14 @@ impl ArchivoMemo {
                 "el bloque {bloque} declara {largo} bytes y sobrepasa el final del archivo"
             )));
         }
-        let mut datos = vec![0u8; largo];
-        self.origen.leer_exacto(offset + 8, &mut datos)?;
+        let datos = match ventanas.buscar(offset + 8, largo) {
+            Some(b) => b.to_vec(),
+            None => {
+                let mut datos = vec![0u8; largo];
+                self.origen.leer_exacto(offset + 8, &mut datos)?;
+                datos
+            }
+        };
         Ok(LecturaMemo::Contenido(Memo { tipo, datos }))
     }
 
@@ -259,5 +357,116 @@ mod pruebas {
         assert_eq!(b.len(), 64);
         assert_eq!(&b[..12], &[0, 0, 0, 1, 0, 0, 0, 4, b'h', b'o', b'l', b'a']);
         assert!(b[12..].iter().all(|&x| x == 0));
+    }
+
+    /// Origen en memoria que cuenta las lecturas.
+    struct EnMemoria {
+        ruta: std::path::PathBuf,
+        datos: Vec<u8>,
+        lecturas: AtomicU64,
+    }
+
+    impl Origen for EnMemoria {
+        fn ruta(&self) -> &Path {
+            &self.ruta
+        }
+        fn leer_en(&self, offset: u64, buf: &mut [u8]) -> Resultado<usize> {
+            self.lecturas.fetch_add(1, Ordering::Relaxed);
+            let desde = (offset as usize).min(self.datos.len());
+            let n = buf.len().min(self.datos.len() - desde);
+            buf[..n].copy_from_slice(&self.datos[desde..desde + n]);
+            Ok(n)
+        }
+        fn firma(&self) -> Resultado<crate::es::Firma> {
+            Ok(crate::es::Firma {
+                tamano: self.datos.len() as u64,
+                modificado: None,
+            })
+        }
+    }
+
+    /// FPT de bloques de 64 con los memos dados, cada uno en sus bloques;
+    /// `hueco` bloques vacíos antes de cada uno. Devuelve el bloque de cada memo.
+    fn fpt(memos: &[Vec<u8>], hueco: u32) -> (Arc<EnMemoria>, Vec<u32>) {
+        let mut datos = vec![0u8; 512];
+        datos[6..8].copy_from_slice(&64u16.to_be_bytes());
+        let mut bloques = Vec::new();
+        for m in memos {
+            datos.resize(datos.len() + hueco as usize * 64, 0);
+            bloques.push((datos.len() / 64) as u32);
+            datos.extend(bloque_fpt(TIPO_FPT_TEXTO, m, 64));
+        }
+        let siguiente = (datos.len() / 64) as u32;
+        datos[0..4].copy_from_slice(&siguiente.to_be_bytes());
+        let origen = Arc::new(EnMemoria {
+            ruta: "prueba.fpt".into(),
+            datos,
+            lecturas: AtomicU64::new(0),
+        });
+        (origen, bloques)
+    }
+
+    fn texto(l: LecturaMemo) -> Vec<u8> {
+        match l {
+            LecturaMemo::Contenido(m) => m.datos,
+            otro => panic!("{otro:?}"),
+        }
+    }
+
+    #[test]
+    fn precarga_lee_los_memos_cercanos_de_una_vez() {
+        // Memos cortos; uno largo en medio (cabe en el trozo, porque le
+        // siguen otros) y otro al final, más largo que el margen.
+        let mut memos: Vec<Vec<u8>> = (0..300).map(|i| format!("memo {i}").into_bytes()).collect();
+        memos[150] = vec![b'x'; 10_000];
+        memos[299] = vec![b'y'; 10_000];
+        let (origen, bloques) = fpt(&memos, 0);
+        let m = ArchivoMemo::desde_origen(origen.clone(), FormatoMemo::Fpt).unwrap();
+        // Sin precarga: dos lecturas por memo.
+        origen.lecturas.store(0, Ordering::Relaxed);
+        for (b, esperado) in bloques.iter().zip(&memos) {
+            assert_eq!(&texto(m.leer(*b).unwrap()), esperado);
+        }
+        assert_eq!(origen.lecturas.load(Ordering::Relaxed), 600);
+        // Con precarga: una lectura para el trozo y otra para los datos del
+        // último memo, que no caben en el margen.
+        origen.lecturas.store(0, Ordering::Relaxed);
+        let v = m.precargar(&bloques).unwrap();
+        assert_eq!(v.lecturas(), 1);
+        for (b, esperado) in bloques.iter().zip(&memos) {
+            assert_eq!(&texto(m.leer_con(*b, &v).unwrap()), esperado);
+        }
+        assert_eq!(origen.lecturas.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn precarga_parte_en_trozos_los_memos_lejanos() {
+        // 200 KB de bloques vacíos entre memos: cada uno en su trozo.
+        let memos: Vec<Vec<u8>> = (0..4).map(|i| format!("lejos {i}").into_bytes()).collect();
+        let (origen, bloques) = fpt(&memos, 3200);
+        let m = ArchivoMemo::desde_origen(origen.clone(), FormatoMemo::Fpt).unwrap();
+        let mut desordenados = bloques.clone();
+        desordenados.reverse();
+        desordenados.push(bloques[0]);
+        desordenados.push(0);
+        let v = m.precargar(&desordenados).unwrap();
+        assert_eq!(v.lecturas(), 4);
+        for (b, esperado) in bloques.iter().zip(&memos) {
+            assert_eq!(&texto(m.leer_con(*b, &v).unwrap()), esperado);
+        }
+    }
+
+    #[test]
+    fn precarga_respeta_los_punteros_danados() {
+        let memos = vec![b"uno".to_vec(), b"dos".to_vec()];
+        let (origen, bloques) = fpt(&memos, 0);
+        let m = ArchivoMemo::desde_origen(origen.clone(), FormatoMemo::Fpt).unwrap();
+        let fuera = 1_000_000;
+        let v = m.precargar(&[bloques[0], bloques[1], fuera]).unwrap();
+        assert_eq!(texto(m.leer_con(bloques[1], &v).unwrap()), b"dos");
+        assert!(matches!(
+            m.leer_con(fuera, &v).unwrap(),
+            LecturaMemo::Invalido(_)
+        ));
     }
 }

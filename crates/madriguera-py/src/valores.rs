@@ -1,6 +1,6 @@
 //! Conversión de valores entre el motor y Python.
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use madriguera::dbf::Registro;
 use madriguera::Valor;
 use pyo3::exceptions::PyTypeError;
@@ -51,6 +51,10 @@ pub fn valor_a_py<'py>(py: Python<'py>, v: &Valor) -> PyResult<Bound<'py, PyAny>
         Valor::Entero(i) => i.into_bound_py_any(py),
         Valor::Doble(f) => f.into_bound_py_any(py),
         Valor::Logico(b) => b.into_bound_py_any(py),
+        // Python solo tiene los años 1 a 9999: lo demás, como inválido, para
+        // que un dato así no impida leer la tabla.
+        Valor::Fecha(f) if !(1..=9999).contains(&f.year()) => fuera_de_rango(py, v),
+        Valor::FechaHora(f) if !(1..=9999).contains(&f.year()) => fuera_de_rango(py, v),
         Valor::Fecha(f) => f.into_bound_py_any(py),
         Valor::FechaHora(f) => f.into_bound_py_any(py),
         Valor::Binario(b) => Ok(PyBytes::new(py, b).into_any()),
@@ -60,6 +64,20 @@ pub fn valor_a_py<'py>(py: Python<'py>, v: &Valor) -> PyResult<Bound<'py, PyAny>
         }
         .into_bound_py_any(py),
     }
+}
+
+/// Fecha que Python no puede representar → `Invalido` con el texto de la fecha.
+fn fuera_de_rango<'py>(py: Python<'py>, v: &Valor) -> PyResult<Bound<'py, PyAny>> {
+    let texto = match v {
+        Valor::Fecha(f) => f.to_string(),
+        Valor::FechaHora(f) => f.to_string(),
+        _ => String::new(),
+    };
+    Invalido {
+        bruto: texto.clone().into_bytes(),
+        motivo: format!("{texto} está fuera de los años 1 a 9999 que admite Python"),
+    }
+    .into_bound_py_any(py)
 }
 
 /// Registro → `dict` con `_recno`, `_deleted` y los campos.
